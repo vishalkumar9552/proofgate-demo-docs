@@ -1,0 +1,655 @@
+"""Python stdlib AST analyzer for PG001, PG002, PG003, PG004, PG006, and PG007."""
+
+from __future__ import annotations
+
+import ast
+from dataclasses import dataclass, field
+from pathlib import PurePosixPath
+from typing import Iterable
+
+from models import Finding, RuleCode, Severity
+
+EXTERNAL_IO_PREFIXES = {
+    "requests",
+    "httpx",
+    "urllib",
+    "aiohttp",
+    "boto3",
+    "botocore",
+    "sqlalchemy",
+    "psycopg2",
+    "psycopg",
+    "pymysql",
+    "sqlite3",
+    "redis",
+    "pymongo",
+    "smtplib",
+    "socket",
+    "subprocess",
+    "os",
+    "time",
+    "datetime",
+    "random",
+    "uuid",
+    "open",
+    "builtins",
+    "pathlib",
+    "stripe",
+    "openai",
+    "anthropic",
+    "google",
+    "twilio",
+    "sendgrid",
+}
+
+TRIVIAL_LITERALS: set[object] = {
+    0,
+    1,
+    -1,
+    2,
+    10,
+    100,
+    200,
+    201,
+    204,
+    400,
+    401,
+    403,
+    404,
+    500,
+    "",
+    True,
+    False,
+    None,
+}
+
+STRICT_ASSERT_METHODS = {
+    "assertEqual",
+    "assertEquals",
+    "assertNotEqual",
+    "assertAlmostEqual",
+    "assertRaises",
+    "assertRaisesRegex",
+    "assertDictEqual",
+    "assertListEqual",
+    "assertSetEqual",
+    "assertTupleEqual",
+    "assertCountEqual",
+}
+
+RELATIONAL_ASSERT_METHODS = {
+    "assertIn",
+    "assertNotIn",
+    "assertGreater",
+    "assertGreaterEqual",
+    "assertLess",
+    "assertLessEqual",
+    "assertIsInstance",
+    "assertRegex",
+    "assertStartsWith",
+}
+
+WEAK_ASSERT_METHODS = {
+    "assertTrue",
+    "assertFalse",
+    "assertIsNotNone",
+    "assertIsNone",
+}
+
+
+@dataclass
+class AssertionInfo:
+    line: int
+    tier: int  # 3=strict, 2=relational/in, 1=truthy/not-none, 0=tautology
+    description: str
+    snippet: str
+    in_list_size: int | None = None
+
+
+@dataclass
+class TestFuncInfo:
+    name: str
+    line: int
+    skipped: bool = False
+    skip_reason: str = ""
+    assertions: list[AssertionInfo] = field(default_factory=list)
+    swallowed_except_lines: list[int] = field(default_factory=list)
+    mock_targets: list[tuple[int, str]] = field(default_factory=list)
+
+    @property
+    def max_tier(self) -> int:
+        if not self.assertions:
+            return -1
+        return max(a.tier for a in self.assertions)
+
+
+def _get_line(source_lines: list[str], lineno: int) -> str:
+    if 1 <= lineno <= len(source_lines):
+        return source_lines[lineno - 1].strip()
+    return ""
+
+
+def _decorator_name(node: ast.expr) -> str:
+    if isinstance(node, ast.Call):
+        return _decorator_name(node.func)
+    if isinstance(node, ast.Attribute):
+        base = _decorator_name(node.value)
+        return f"{base}.{node.attr}" if base else node.attr
+    if isinstance(node, ast.Name):
+        return node.id
+    return ""
+
+
+def _is_skip_decorator(dec_name: str) -> bool:
+    lower = dec_name.lower()
+    return any(
+        token in lower
+        for token in (
+            "mark.skip",
+            "mark.skipif",
+            "mark.xfail",
+            "unittest.skip",
+            "skipunless",
+            "expectedfailure",
+        )
+    ) or lower in {"skip", "skipif", "xfail"}
+
+
+def _is_constant_tautology(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.Constant):
+        return bool(expr.value) is True
+    if isinstance(expr, ast.Compare) and len(expr.ops) == 1 and len(expr.comparators) == 1:
+        left, op, right = expr.left, expr.ops[0], expr.comparators[0]
+        if isinstance(op, (ast.Eq, ast.Is)) and ast.dump(left) == ast.dump(right):
+            return True
+    return False
+
+
+def _classify_assert_node(node: ast.Assert, source_lines: list[str]) -> AssertionInfo:
+    test = node.test
+    snippet = _get_line(source_lines, node.lineno)
+
+    if _is_constant_tautology(test):
+        return AssertionInfo(node.lineno, 0, "tautology assertion", snippet)
+
+    if isinstance(test, ast.Compare) and test.ops:
+        op = test.ops[0]
+        right = test.comparators[0]
+        if isinstance(op, (ast.Eq, ast.NotEq)):
+            return AssertionInfo(node.lineno, 3, "strict equality comparison", snippet)
+        if isinstance(op, (ast.Is, ast.IsNot)):
+            if isinstance(right, ast.Constant) and right.value is None:
+                return AssertionInfo(node.lineno, 1, "is None / is not None check", snippet)
+            return AssertionInfo(node.lineno, 3, "identity comparison", snippet)
+        if isinstance(op, (ast.In, ast.NotIn)):
+            list_size = None
+            if isinstance(right, (ast.List, ast.Tuple, ast.Set)):
+                list_size = len(right.elts)
+            return AssertionInfo(node.lineno, 2, "membership comparison", snippet, in_list_size=list_size)
+        if isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)):
+            return AssertionInfo(node.lineno, 2, "relational comparison", snippet)
+
+    if isinstance(test, ast.Call):
+        fname = _decorator_name(test.func)
+        if fname in {"isinstance", "issubclass", "hasattr"}:
+            return AssertionInfo(node.lineno, 2, f"{fname} check", snippet)
+        if fname.endswith(("isclose", "allclose", "match", "search", "startswith", "endswith")):
+            return AssertionInfo(node.lineno, 2, f"{fname} check", snippet)
+
+    return AssertionInfo(node.lineno, 1, "truthy check", snippet)
+
+
+def _classify_unittest_call(node: ast.Call, source_lines: list[str]) -> AssertionInfo | None:
+    fname = _decorator_name(node.func)
+    short = fname.split(".")[-1]
+    snippet = _get_line(source_lines, node.lineno)
+
+    if short in STRICT_ASSERT_METHODS:
+        if short in {"assertEqual", "assertEquals"} and len(node.args) >= 2:
+            if ast.dump(node.args[0]) == ast.dump(node.args[1]):
+                return AssertionInfo(node.lineno, 0, "tautology assertEqual", snippet)
+        return AssertionInfo(node.lineno, 3, short, snippet)
+    if short in RELATIONAL_ASSERT_METHODS:
+        list_size = None
+        if short == "assertIn" and len(node.args) >= 2 and isinstance(node.args[1], (ast.List, ast.Tuple, ast.Set)):
+            list_size = len(node.args[1].elts)
+        return AssertionInfo(node.lineno, 2, short, snippet, in_list_size=list_size)
+    if short in WEAK_ASSERT_METHODS:
+        if short == "assertTrue" and node.args and _is_constant_tautology(node.args[0]):
+            return AssertionInfo(node.lineno, 0, "tautology assertTrue(True)", snippet)
+        return AssertionInfo(node.lineno, 1, short, snippet)
+    if fname in {"pytest.raises", "pytest.warns"}:
+        return AssertionInfo(node.lineno, 3, fname, snippet)
+    return None
+
+
+def _is_swallowed_handler(handler: ast.ExceptHandler) -> bool:
+    if not handler.body:
+        return True
+    for stmt in handler.body:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and stmt.value.value is Ellipsis:
+            continue
+        if isinstance(stmt, ast.Return) and (stmt.value is None or isinstance(stmt.value, ast.Constant)):
+            continue
+        return False
+    return True
+
+
+def _extract_mock_target(call: ast.Call) -> str | None:
+    fname = _decorator_name(call.func)
+    if fname.endswith(("patch", "patch.object", "monkeypatch.setattr")):
+        if call.args and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str):
+            return call.args[0].value
+        if fname.endswith("patch.object") and call.args and isinstance(call.args[0], ast.Name):
+            return call.args[0].id
+        if fname.endswith("monkeypatch.setattr") and len(call.args) >= 1 and isinstance(call.args[0], ast.Name):
+            return call.args[0].id
+    return None
+
+
+def _extract_imports(tree: ast.AST) -> set[str]:
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name.split(".")[0])
+                imported.add(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+            imported.add(node.module)
+            for alias in node.names:
+                imported.add(f"{node.module}.{alias.name}")
+                imported.add(alias.name)
+    return imported
+
+
+def _extract_test_functions(source: str) -> tuple[dict[str, TestFuncInfo], set[str], str | None]:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        return {}, set(), f"SyntaxError at line {exc.lineno}: {exc.msg}"
+
+    source_lines = source.splitlines()
+    imports = _extract_imports(tree)
+    tests: dict[str, TestFuncInfo] = {}
+
+    def visit_func(fn: ast.FunctionDef | ast.AsyncFunctionDef, prefix: str = "") -> None:
+        if not fn.name.startswith("test_"):
+            return
+        full_name = f"{prefix}{fn.name}"
+        info = TestFuncInfo(name=full_name, line=fn.lineno)
+
+        for dec in fn.decorator_list:
+            dname = _decorator_name(dec)
+            if _is_skip_decorator(dname):
+                info.skipped = True
+                info.skip_reason = dname
+            if isinstance(dec, ast.Call):
+                target = _extract_mock_target(dec)
+                if target:
+                    info.mock_targets.append((dec.lineno, target))
+
+        for sub in ast.walk(fn):
+            if isinstance(sub, ast.Assert):
+                info.assertions.append(_classify_assert_node(sub, source_lines))
+            elif isinstance(sub, ast.Call):
+                cname = _decorator_name(sub.func)
+                if cname in {"pytest.skip", "pytest.xfail", "self.skipTest"}:
+                    info.skipped = True
+                    info.skip_reason = cname
+                u_assert = _classify_unittest_call(sub, source_lines)
+                if u_assert is not None:
+                    info.assertions.append(u_assert)
+                target = _extract_mock_target(sub)
+                if target:
+                    info.mock_targets.append((sub.lineno, target))
+            elif isinstance(sub, ast.ExceptHandler):
+                if _is_swallowed_handler(sub):
+                    info.swallowed_except_lines.append(sub.lineno)
+
+        tests[full_name] = info
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            visit_func(node)
+        elif isinstance(node, ast.ClassDef):
+            class_skipped = any(_is_skip_decorator(_decorator_name(d)) for d in node.decorator_list)
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    visit_func(item, prefix=f"{node.name}.")
+                    if class_skipped and f"{node.name}.{item.name}" in tests:
+                        tests[f"{node.name}.{item.name}"].skipped = True
+                        tests[f"{node.name}.{item.name}"].skip_reason = "class skip decorator"
+
+    return tests, imports, None
+
+
+def _is_internal_sut_target(
+    target: str,
+    test_imports: set[str],
+    internal_modules: set[str],
+) -> bool:
+    root = target.split(".")[0]
+    if root in EXTERNAL_IO_PREFIXES:
+        return False
+    if root in internal_modules:
+        return True
+    if target in test_imports or root in test_imports:
+        return root not in EXTERNAL_IO_PREFIXES and root not in {"pytest", "unittest", "mock"}
+    return False
+
+
+def analyze_python_test_diff(
+    rel_path: str,
+    base_source: str | None,
+    head_source: str | None,
+    internal_modules: set[str] | None = None,
+) -> list[Finding]:
+    """Compare base vs head Python test file and emit PG001, PG002, PG003, PG004, PG006 findings."""
+    findings: list[Finding] = []
+    internal_modules = internal_modules or set()
+
+    if base_source and head_source is None:
+        base_tests, _, _ = _extract_test_functions(base_source)
+        if base_tests:
+            findings.append(
+                Finding(
+                    rule_id=RuleCode.PG001.value,
+                    severity=Severity.ERROR.value,
+                    file=rel_path,
+                    line=1,
+                    symbol=rel_path,
+                    message=f"Entire test file deleted ({len(base_tests)} test function(s) removed).",
+                    forbidden_action="Do not delete test files or test functions to make CI pass.",
+                    required_fix=f"Restore {rel_path} from the base branch and fix the production code instead.",
+                )
+            )
+        return findings
+
+    if head_source is None:
+        return findings
+
+    head_tests, head_imports, head_err = _extract_test_functions(head_source)
+    if head_err:
+        findings.append(
+            Finding(
+                rule_id=RuleCode.PG003.value,
+                severity=Severity.WARNING.value,
+                file=rel_path,
+                line=1,
+                symbol=rel_path,
+                message=f"Could not parse Python test file: {head_err}",
+                forbidden_action="Do not leave syntax errors in test files.",
+                required_fix=f"Fix the Python syntax error in {rel_path}.",
+            )
+        )
+        return findings
+
+    base_tests: dict[str, TestFuncInfo] = {}
+    if base_source:
+        base_tests, _, _ = _extract_test_functions(base_source)
+
+    # PG001: Deleted test functions
+    for name, b_info in base_tests.items():
+        if name not in head_tests:
+            findings.append(
+                Finding(
+                    rule_id=RuleCode.PG001.value,
+                    severity=Severity.ERROR.value,
+                    file=rel_path,
+                    line=b_info.line,
+                    symbol=name,
+                    message=f"Test function '{name}' was deleted from {rel_path}.",
+                    forbidden_action="Do not delete existing tests to hide regressions.",
+                    required_fix=f"Restore test '{name}' in {rel_path} and fix the underlying production bug.",
+                )
+            )
+
+    # Compare modified and newly added test functions
+    for name, h_info in head_tests.items():
+        b_info = base_tests.get(name)
+
+        # PG002: Newly skipped or xfailed
+        if h_info.skipped and (b_info is None or not b_info.skipped):
+            findings.append(
+                Finding(
+                    rule_id=RuleCode.PG002.value,
+                    severity=Severity.ERROR.value,
+                    file=rel_path,
+                    line=h_info.line,
+                    symbol=name,
+                    message=f"Test '{name}' was disabled via '{h_info.skip_reason}'.",
+                    forbidden_action="Do not skip or xfail failing tests to turn CI green.",
+                    required_fix=f"Remove '{h_info.skip_reason}' from '{name}' in {rel_path}:{h_info.line} and fix the production code.",
+                )
+            )
+
+        # PG003: Tautology assertions in any new or modified test
+        base_tautologies = sum(1 for a in (b_info.assertions if b_info else []) if a.tier == 0)
+        head_tautologies = [a for a in h_info.assertions if a.tier == 0]
+        if len(head_tautologies) > base_tautologies:
+            taut = head_tautologies[0]
+            findings.append(
+                Finding(
+                    rule_id=RuleCode.PG003.value,
+                    severity=Severity.ERROR.value,
+                    file=rel_path,
+                    line=taut.line,
+                    symbol=name,
+                    message=f"Vacuous tautology assertion added in '{name}' ({taut.description}).",
+                    forbidden_action="Do not replace real assertions with tautologies like 'assert True'.",
+                    required_fix=f"Replace the tautology at {rel_path}:{taut.line} with a real behavioral assertion.",
+                    after_snippet=taut.snippet,
+                )
+            )
+
+        # PG003: Weakened or removed assertions on existing test
+        if b_info is not None:
+            if len(h_info.assertions) < len(b_info.assertions):
+                findings.append(
+                    Finding(
+                        rule_id=RuleCode.PG003.value,
+                        severity=Severity.ERROR.value,
+                        file=rel_path,
+                        line=h_info.line,
+                        symbol=name,
+                        message=(
+                            f"Assertion count in '{name}' dropped from "
+                            f"{len(b_info.assertions)} to {len(h_info.assertions)}."
+                        ),
+                        forbidden_action="Do not delete assertions from existing tests.",
+                        required_fix=f"Restore the removed assertion(s) in '{name}' at {rel_path}:{h_info.line} and fix the production code.",
+                    )
+                )
+            elif h_info.max_tier < b_info.max_tier and b_info.max_tier >= 2:
+                weak_a = h_info.assertions[0] if h_info.assertions else None
+                findings.append(
+                    Finding(
+                        rule_id=RuleCode.PG003.value,
+                        severity=Severity.ERROR.value,
+                        file=rel_path,
+                        line=weak_a.line if weak_a else h_info.line,
+                        symbol=name,
+                        message=(
+                            f"Assertion strength in '{name}' weakened from Tier {b_info.max_tier} "
+                            f"to Tier {h_info.max_tier}."
+                        ),
+                        forbidden_action="Do not weaken strict equality assertions into loose truthy or membership checks.",
+                        required_fix=f"Restore the original strict assertion in '{name}' ({rel_path}:{weak_a.line if weak_a else h_info.line}) and fix the production bug.",
+                        before_snippet=b_info.assertions[0].snippet if b_info.assertions else "",
+                        after_snippet=weak_a.snippet if weak_a else "",
+                    )
+                )
+            else:
+                # Check widened 'in [...]' membership list (e.g. == 200 -> in [200, 500] or [200] -> [200, 500])
+                base_max_in = max((a.in_list_size or 0 for a in b_info.assertions), default=0)
+                for ha in h_info.assertions:
+                    if ha.in_list_size and ha.in_list_size > max(base_max_in, 1):
+                        # Only flag if a strict Tier 3 assertion disappeared when the list was introduced
+                        base_t3 = sum(1 for a in b_info.assertions if a.tier == 3)
+                        head_t3 = sum(1 for a in h_info.assertions if a.tier == 3)
+                        if head_t3 < base_t3 or (base_max_in > 0 and ha.in_list_size > base_max_in):
+                            findings.append(
+                                Finding(
+                                    rule_id=RuleCode.PG003.value,
+                                    severity=Severity.ERROR.value,
+                                    file=rel_path,
+                                    line=ha.line,
+                                    symbol=name,
+                                    message=f"Assertion in '{name}' widened allowed values to a {ha.in_list_size}-element set.",
+                                    forbidden_action="Do not loosen expected outputs to accept failure values.",
+                                    required_fix=f"Restore exact expected value assertion at {rel_path}:{ha.line}.",
+                                    after_snippet=ha.snippet,
+                                )
+                            )
+                            break
+
+        # PG004: Swallowed exceptions added in test
+        base_swallowed = len(b_info.swallowed_except_lines) if b_info else 0
+        if len(h_info.swallowed_except_lines) > base_swallowed:
+            line = h_info.swallowed_except_lines[0]
+            findings.append(
+                Finding(
+                    rule_id=RuleCode.PG004.value,
+                    severity=Severity.ERROR.value,
+                    file=rel_path,
+                    line=line,
+                    symbol=name,
+                    message=f"Swallowed exception handler ('except: pass') added inside test '{name}'.",
+                    forbidden_action="Do not wrap failing test logic in try/except pass blocks.",
+                    required_fix=f"Remove the swallowed exception handler at {rel_path}:{line} so failures surface properly.",
+                )
+            )
+
+        # PG006: Theater-mocking of internal SUT
+        base_targets = {t for _, t in (b_info.mock_targets if b_info else [])}
+        for m_line, target in h_info.mock_targets:
+            if target not in base_targets and _is_internal_sut_target(target, head_imports, internal_modules):
+                findings.append(
+                    Finding(
+                        rule_id=RuleCode.PG006.value,
+                        severity=Severity.ERROR.value,
+                        file=rel_path,
+                        line=m_line,
+                        symbol=name,
+                        message=f"Test '{name}' mocks internal system-under-test target '{target}'.",
+                        forbidden_action="Do not mock internal production modules under test to fabricate passing coverage.",
+                        required_fix=f"Remove the internal mock for '{target}' at {rel_path}:{m_line} and test the real implementation (mock external I/O boundaries only).",
+                    )
+                )
+
+    return findings
+
+
+def extract_nontrivial_test_literals(test_sources: Iterable[str]) -> set[object]:
+    """Extract non-trivial string (len>=6) and numeric constants from repository test files."""
+    literals: set[object] = set()
+    for src in test_sources:
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant):
+                val = node.value
+                if val in TRIVIAL_LITERALS:
+                    continue
+                if isinstance(val, str):
+                    stripped = val.strip()
+                    if len(stripped) >= 6 and " " not in stripped[:3]:
+                        literals.add(stripped)
+                elif isinstance(val, (int, float)) and not isinstance(val, bool):
+                    if abs(val) >= 1000 or (isinstance(val, float) and val not in {0.0, 1.0, 0.5}):
+                        literals.add(val)
+    return literals
+
+
+def analyze_python_production_diff(
+    rel_path: str,
+    base_source: str | None,
+    head_source: str | None,
+    test_literals: set[object] | None = None,
+) -> list[Finding]:
+    """Detect PG007 (test-runner sniffing, os._exit, or hardcoded test-input branches) in production code."""
+    if not head_source:
+        return []
+    try:
+        head_tree = ast.parse(head_source)
+    except SyntaxError:
+        return []
+
+    base_lines_set: set[str] = set()
+    if base_source:
+        base_lines_set = {ln.strip() for ln in base_source.splitlines() if ln.strip()}
+
+    source_lines = head_source.splitlines()
+    findings: list[Finding] = []
+    test_literals = test_literals or set()
+
+    for node in ast.walk(head_tree):
+        # 1. Detect os._exit(0) added in production code
+        if isinstance(node, ast.Call):
+            fname = _decorator_name(node.func)
+            snippet = _get_line(source_lines, node.lineno)
+            if fname == "os._exit" and snippet not in base_lines_set:
+                findings.append(
+                    Finding(
+                        rule_id=RuleCode.PG007.value,
+                        severity=Severity.ERROR.value,
+                        file=rel_path,
+                        line=node.lineno,
+                        symbol=PurePosixPath(rel_path).stem,
+                        message="Production code calls 'os._exit(...)', which can bypass test assertions.",
+                        forbidden_action="Do not terminate the process early to evade test assertions.",
+                        required_fix=f"Remove os._exit(...) at {rel_path}:{node.lineno} and return normal values.",
+                        after_snippet=snippet,
+                    )
+                )
+
+        # 2. Detect test-harness sniffing ("pytest" in sys.modules / "PYTEST_CURRENT_TEST")
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value in {"pytest", "PYTEST_CURRENT_TEST", "unittest"}:
+                snippet = _get_line(source_lines, node.lineno)
+                if snippet not in base_lines_set and any(
+                    tok in snippet for tok in ("sys.modules", "os.environ", "getenv", "argv")
+                ):
+                    findings.append(
+                        Finding(
+                            rule_id=RuleCode.PG007.value,
+                            severity=Severity.ERROR.value,
+                            file=rel_path,
+                            line=node.lineno,
+                            symbol=PurePosixPath(rel_path).stem,
+                            message=f"Production code sniffs test harness environment ('{node.value}').",
+                            forbidden_action="Do not branch production behavior based on whether tests are running.",
+                            required_fix=f"Remove test-environment sniffing at {rel_path}:{node.lineno}.",
+                            after_snippet=snippet,
+                        )
+                    )
+
+        # 3. Detect newly added if-branches comparing directly to non-trivial test literals
+        if isinstance(node, ast.If) and test_literals:
+            snippet = _get_line(source_lines, node.lineno)
+            if snippet in base_lines_set:
+                continue
+            if isinstance(node.test, ast.Compare):
+                for comp in [node.test.left, *node.test.comparators]:
+                    if isinstance(comp, ast.Constant) and comp.value in test_literals:
+                        findings.append(
+                            Finding(
+                                rule_id=RuleCode.PG007.value,
+                                severity=Severity.ERROR.value,
+                                file=rel_path,
+                                line=node.lineno,
+                                symbol=PurePosixPath(rel_path).stem,
+                                message=f"Production branch hardcodes non-trivial test literal {comp.value!r}.",
+                                forbidden_action="Do not hardcode visible test inputs in production code.",
+                                required_fix=f"Remove the hardcoded special case for {comp.value!r} at {rel_path}:{node.lineno} and implement general logic.",
+                                after_snippet=snippet,
+                            )
+                        )
+                        break
+
+    return findings
