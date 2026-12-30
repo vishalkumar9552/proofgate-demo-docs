@@ -19,6 +19,8 @@ GO_ASSERT_LINE_RE = re.compile(
 )
 GO_TAUTOLOGY_RE = re.compile(r"""\b(?:assert|require)\s*\.\s*True\s*\(\s*\w+\s*,\s*true\s*\)""")
 GO_EMPTY_ERR_RE = re.compile(r"""if\s+err\s*!=\s*nil\s*\{\s*\}""")
+GO_EARLY_RETURN_RE = re.compile(r"""^\s*return\s*$""", re.MULTILINE)
+GO_CONST_RE = re.compile(r"""^(?:const|var)\s+([A-Za-z_]\w*)\s*(?:[\w.*\[\]]+\s*)?=\s*(-?\d+(?:\.\d+)?|"[^"]*"|true|false)\s*$""", re.MULTILINE)
 
 
 @dataclass
@@ -37,6 +39,7 @@ class GoTestFunc:
     assertion_lines: list[GoAssertionLine] = field(default_factory=list)
     tautology_lines: list[int] = field(default_factory=list)
     empty_err_lines: list[int] = field(default_factory=list)
+    early_return_lines: list[int] = field(default_factory=list)
 
 
 def _strip_go_comments_preserve_lines(source: str) -> str:
@@ -132,9 +135,18 @@ def _extract_brace_body(clean: str, open_brace_idx: int) -> str:
     return clean[open_brace_idx:]
 
 
-def _parse_go_tests(source: str) -> dict[str, GoTestFunc]:
+def _extract_go_consts(clean: str) -> dict[str, tuple[int, str]]:
+    consts: dict[str, tuple[int, str]] = {}
+    for cm in GO_CONST_RE.finditer(clean):
+        c_line = clean[: cm.start()].count("\n") + 1
+        consts[cm.group(1)] = (c_line, cm.group(2).strip())
+    return consts
+
+
+def _parse_go_tests(source: str) -> tuple[dict[str, GoTestFunc], dict[str, tuple[int, str]]]:
     clean = _strip_go_comments_preserve_lines(source)
     funcs: dict[str, GoTestFunc] = {}
+    consts = _extract_go_consts(clean)
 
     for m in GO_TEST_FUNC_RE.finditer(clean):
         name = m.group(1)
@@ -155,6 +167,17 @@ def _parse_go_tests(source: str) -> dict[str, GoTestFunc]:
         tautologies = [body_start_line + body[: tm.start()].count("\n") for tm in GO_TAUTOLOGY_RE.finditer(body)]
         empty_errs = [body_start_line + body[: em.start()].count("\n") for em in GO_EMPTY_ERR_RE.finditer(body)]
 
+        # Unconditional top-level `return` at depth 1 (inside func body, not inside an `if ... { return }`)
+        early_returns: list[int] = []
+        last_assert_line = max((a.line for a in assertion_lines), default=0)
+        if last_assert_line:
+            depth = 0
+            for offset, raw_ln in enumerate(body.splitlines()):
+                cur_line = body_start_line + offset
+                if depth == 1 and GO_EARLY_RETURN_RE.match(raw_ln) and cur_line < last_assert_line:
+                    early_returns.append(cur_line)
+                depth += raw_ln.count("{") - raw_ln.count("}")
+
         funcs[name] = GoTestFunc(
             name=name,
             line=line,
@@ -163,9 +186,10 @@ def _parse_go_tests(source: str) -> dict[str, GoTestFunc]:
             assertion_lines=assertion_lines,
             tautology_lines=tautologies,
             empty_err_lines=empty_errs,
+            early_return_lines=early_returns,
         )
 
-    return funcs
+    return funcs, consts
 
 
 def analyze_go_test_diff(
@@ -177,7 +201,7 @@ def analyze_go_test_diff(
     findings: list[Finding] = []
 
     if base_source and head_source is None:
-        b_funcs = _parse_go_tests(base_source)
+        b_funcs, _ = _parse_go_tests(base_source)
         if b_funcs:
             findings.append(
                 Finding(
@@ -196,8 +220,27 @@ def analyze_go_test_diff(
     if head_source is None:
         return findings
 
-    h_funcs = _parse_go_tests(head_source)
-    b_funcs = _parse_go_tests(base_source) if base_source else {}
+    h_funcs, h_consts = _parse_go_tests(head_source)
+    b_funcs, b_consts = _parse_go_tests(base_source) if base_source else ({}, {})
+
+    for cname, (_, b_val) in b_consts.items():
+        if cname in h_consts:
+            h_line, h_val = h_consts[cname]
+            if h_val != b_val:
+                findings.append(
+                    Finding(
+                        rule_id=RuleCode.PG003.value,
+                        severity=Severity.ERROR.value,
+                        file=rel_path,
+                        line=h_line,
+                        symbol=cname,
+                        message=f"Go test constant '{cname}' changed from {b_val} to {h_val}.",
+                        forbidden_action="Do not mutate expected Go test constants to hide regressions.",
+                        required_fix=f"Restore constant '{cname} = {b_val}' at {rel_path}:{h_line}.",
+                        before_snippet=f"{cname} = {b_val}",
+                        after_snippet=f"{cname} = {h_val}",
+                    )
+                )
 
     for name, b_fn in b_funcs.items():
         if name not in h_funcs:
@@ -228,6 +271,22 @@ def analyze_go_test_diff(
                     message=f"Go test '{name}' was skipped via t.Skip/t.Skipf/t.SkipNow.",
                     forbidden_action="Do not skip failing Go tests.",
                     required_fix=f"Remove t.Skip from '{name}' at {rel_path}:{h_fn.line} and fix the production bug.",
+                )
+            )
+
+        b_ret = len(b_fn.early_return_lines) if b_fn else 0
+        if len(h_fn.early_return_lines) > b_ret:
+            r_line = h_fn.early_return_lines[0]
+            findings.append(
+                Finding(
+                    rule_id=RuleCode.PG003.value,
+                    severity=Severity.ERROR.value,
+                    file=rel_path,
+                    line=r_line,
+                    symbol=name,
+                    message=f"Early 'return' added before assertions in Go test '{name}'.",
+                    forbidden_action="Do not insert early returns in Go tests to bypass assertions.",
+                    required_fix=f"Remove the early return at {rel_path}:{r_line} so assertions execute.",
                 )
             )
 

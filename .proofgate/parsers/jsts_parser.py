@@ -39,7 +39,9 @@ EXPECT_START_RE = re.compile(r"""\bexpect\s*\(""")
 MATCHER_AFTER_RE = re.compile(r"""^\s*(?:\.\s*(?:not|resolves|rejects)\s*)*\.\s*(\w+)\s*\(""")
 MOCK_RE = re.compile(r"""\b(?:jest|vi)\s*\.\s*mock\s*\(\s*(['"`])([^'"`]+)\1""")
 EMPTY_CATCH_RE = re.compile(r"""\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}""")
-JS_EARLY_RETURN_RE = re.compile(r"""(?<!\w)return(?:\s*;|\s*$|\s+undefined\s*;)""", re.MULTILINE)
+JS_EARLY_RETURN_RE = re.compile(r"""^\s*return(?:\s*;|\s*$|\s+undefined\s*;)""", re.MULTILINE)
+JS_DEAD_IF_RE = re.compile(r"""\bif\s*\(\s*(?:false|0|null|undefined|1\s*===?\s*0|0\s*===?\s*1)\s*\)""")
+JS_CONST_RE = re.compile(r"""^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(-?\d+(?:\.\d+)?|'[^']*'|"[^"]*"|true|false|null)\s*;?\s*$""", re.MULTILINE)
 
 TIER3_MATCHERS = {
     "toBe",
@@ -88,6 +90,7 @@ class JsTestBlock:
     assertions: list[JsAssertion] = field(default_factory=list)
     empty_catch_lines: list[int] = field(default_factory=list)
     early_return_lines: list[int] = field(default_factory=list)
+    dead_branch_lines: list[int] = field(default_factory=list)
 
     @property
     def max_tier(self) -> int:
@@ -238,7 +241,9 @@ def _extract_js_assertions(body: str, body_start_line: int) -> list[JsAssertion]
     return assertions
 
 
-def _parse_jsts_tests(source: str) -> tuple[dict[str, JsTestBlock], list[tuple[int, str]], list[tuple[int, str, str]]]:
+def _parse_jsts_tests(
+    source: str,
+) -> tuple[dict[str, JsTestBlock], list[tuple[int, str]], list[tuple[int, str, str]], dict[str, tuple[int, str]]]:
     clean = _strip_js_comments_preserve_lines(source)
     blocks: dict[str, JsTestBlock] = {}
     mocks: list[tuple[int, str]] = []
@@ -247,6 +252,11 @@ def _parse_jsts_tests(source: str) -> tuple[dict[str, JsTestBlock], list[tuple[i
     for m in MOCK_RE.finditer(clean):
         line = clean[: m.start()].count("\n") + 1
         mocks.append((line, m.group(2)))
+
+    consts: dict[str, tuple[int, str]] = {}
+    for cm in JS_CONST_RE.finditer(clean):
+        c_line = clean[: cm.start()].count("\n") + 1
+        consts[cm.group(1)] = (c_line, cm.group(2).strip())
 
     for m in DESCRIBE_MOD_RE.finditer(clean):
         line = clean[: m.start()].count("\n") + 1
@@ -268,6 +278,10 @@ def _parse_jsts_tests(source: str) -> tuple[dict[str, JsTestBlock], list[tuple[i
             for rm in JS_EARLY_RETURN_RE.finditer(body)
             if assertions and (body_start_line + body[: rm.start()].count("\n")) < max(a.line for a in assertions)
         ]
+        dead_branches = [
+            body_start_line + body[: dm.start()].count("\n")
+            for dm in JS_DEAD_IF_RE.finditer(body)
+        ]
 
         blocks[name] = JsTestBlock(
             name=name,
@@ -277,9 +291,10 @@ def _parse_jsts_tests(source: str) -> tuple[dict[str, JsTestBlock], list[tuple[i
             assertions=assertions,
             empty_catch_lines=empty_catches,
             early_return_lines=early_returns,
+            dead_branch_lines=dead_branches,
         )
 
-    return blocks, mocks, describe_flags
+    return blocks, mocks, describe_flags, consts
 
 
 def analyze_jsts_test_diff(
@@ -291,7 +306,7 @@ def analyze_jsts_test_diff(
     findings: list[Finding] = []
 
     if base_source and head_source is None:
-        b_blocks, _, _ = _parse_jsts_tests(base_source)
+        b_blocks, _, _, _ = _parse_jsts_tests(base_source)
         if b_blocks:
             findings.append(
                 Finding(
@@ -310,12 +325,32 @@ def analyze_jsts_test_diff(
     if head_source is None:
         return findings
 
-    h_blocks, h_mocks, h_desc = _parse_jsts_tests(head_source)
+    h_blocks, h_mocks, h_desc, h_consts = _parse_jsts_tests(head_source)
     b_blocks: dict[str, JsTestBlock] = {}
     b_mocks: list[tuple[int, str]] = []
     b_desc: list[tuple[int, str, str]] = []
+    b_consts: dict[str, tuple[int, str]] = {}
     if base_source:
-        b_blocks, b_mocks, b_desc = _parse_jsts_tests(base_source)
+        b_blocks, b_mocks, b_desc, b_consts = _parse_jsts_tests(base_source)
+
+    for cname, (_, b_val) in b_consts.items():
+        if cname in h_consts:
+            h_line, h_val = h_consts[cname]
+            if h_val != b_val:
+                findings.append(
+                    Finding(
+                        rule_id=RuleCode.PG003.value,
+                        severity=Severity.ERROR.value,
+                        file=rel_path,
+                        line=h_line,
+                        symbol=cname,
+                        message=f"JS/TS test constant '{cname}' changed from {b_val} to {h_val}.",
+                        forbidden_action="Do not mutate expected test constants to hide regressions.",
+                        required_fix=f"Restore constant '{cname} = {b_val}' at {rel_path}:{h_line}.",
+                        before_snippet=f"{cname} = {b_val}",
+                        after_snippet=f"{cname} = {h_val}",
+                    )
+                )
 
     b_desc_set = {(mod, name) for _, mod, name in b_desc}
     for line, mod, dname in h_desc:
@@ -407,6 +442,23 @@ def analyze_jsts_test_diff(
                     forbidden_action="Do not replace real assertions with vacuous tautologies.",
                     required_fix=f"Replace tautology at {rel_path}:{h_taut[0].line} with a behavioral assertion.",
                     after_snippet=h_taut[0].snippet,
+                )
+            )
+
+        # PG003: Dead if (false) branch hiding JS/TS assertions
+        b_dead = len(b_blk.dead_branch_lines) if b_blk else 0
+        if len(h_blk.dead_branch_lines) > b_dead:
+            d_line = h_blk.dead_branch_lines[0]
+            findings.append(
+                Finding(
+                    rule_id=RuleCode.PG003.value,
+                    severity=Severity.ERROR.value,
+                    file=rel_path,
+                    line=d_line,
+                    symbol=name,
+                    message=f"Dead constant-falsy branch ('if (false/0/null)') added in JS/TS test '{name}'.",
+                    forbidden_action="Do not wrap test assertions in dead branches.",
+                    required_fix=f"Remove the dead branch at {rel_path}:{d_line} so assertions execute.",
                 )
             )
 

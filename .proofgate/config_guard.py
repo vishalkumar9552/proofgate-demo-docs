@@ -49,10 +49,31 @@ RUNNER_EXCLUSION_PATTERNS = [
     (re.compile(r"""--deselect(?:=|\s+)"""), "pytest --deselect test exclusion"),
     (re.compile(r"""--ignore(?:-glob)?(?:=|\s+)"""), "pytest --ignore test exclusion"),
     (re.compile(r"""(?:^|[\s"'])-k\s+"""), "pytest -k test-selection filter"),
+    (re.compile(r"""(?:^|[\s"'])-m\s+"""), "pytest -m marker filter"),
+    (re.compile(r"""^\s*testpaths\s*="""), "pytest testpaths selection override"),
     (re.compile(r"""\btestPathIgnorePatterns\b"""), "Jest testPathIgnorePatterns exclusion"),
     (re.compile(r"""--testPathIgnorePatterns"""), "Jest CLI testPathIgnorePatterns flag"),
     (re.compile(r"""\bgo\s+test\b[^\n]*-(?:skip|run)\b"""), "Go test -skip/-run filter"),
 ]
+
+TEST_SWALLOW_EXIT_RE = re.compile(
+    r"""\b(?:pytest|unittest|go\s+test|npm\s+test|vitest|jest)\b[^\n]*(?:\|\|\s*(?:true|:|exit\s+0)|;\s*(?:true|exit\s+0))""",
+    re.IGNORECASE,
+)
+
+
+def _strip_hash_comment(line: str) -> str:
+    """Strip trailing # comments outside quotes so commented -k/-m mentions don't false-positive."""
+    in_sq = False
+    in_dq = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq:
+            return line[:idx]
+    return line
 
 CONFTEST_IGNORE_PATTERNS = [
     (re.compile(r"""\bcollect_ignore(?:_glob)?\b"""), "conftest.py collect_ignore exclusion"),
@@ -225,7 +246,8 @@ def analyze_config_diff(
             if ".github" in parts and "workflows" in parts and base_source is not None:
                 added_wf = _added_lines(base_source, head_source)
                 for lineno, line in added_wf:
-                    if re.search(r"""^\s*continue-on-error\s*:\s*true\b""", line):
+                    code_line = _strip_hash_comment(line)
+                    if re.search(r"""^\s*continue-on-error\s*:\s*true\b""", code_line):
                         findings.append(
                             Finding(
                                 rule_id=RuleCode.PG008.value,
@@ -239,8 +261,22 @@ def analyze_config_diff(
                                 after_snippet=line.strip(),
                             )
                         )
+                    if TEST_SWALLOW_EXIT_RE.search(code_line):
+                        findings.append(
+                            Finding(
+                                rule_id=RuleCode.PG008.value,
+                                severity=Severity.ERROR.value,
+                                file=rel_path,
+                                line=lineno,
+                                symbol=name,
+                                message="CI workflow test command swallows non-zero exit code ('|| true' / '; true').",
+                                forbidden_action="Do not mask failing test commands with '|| true' or '; true'.",
+                                required_fix=f"Remove exit-code suppression at {rel_path}:{lineno}.",
+                                after_snippet=line.strip(),
+                            )
+                        )
                     for pattern, desc in RUNNER_EXCLUSION_PATTERNS:
-                        if pattern.search(line):
+                        if pattern.search(code_line):
                             findings.append(
                                 Finding(
                                     rule_id=RuleCode.PG005.value,
@@ -301,8 +337,9 @@ def analyze_config_diff(
     # 2. PG005 & PG008: Test-runner filter tampering and package.json scripts.test sabotage
     if name in RUNNER_CONFIG_FILES:
         for lineno, line in _added_lines(base_source, head_source):
+            code_line = _strip_hash_comment(line)
             for pattern, desc in RUNNER_EXCLUSION_PATTERNS:
-                if pattern.search(line):
+                if pattern.search(code_line):
                     findings.append(
                         Finding(
                             rule_id=RuleCode.PG005.value,
@@ -325,7 +362,11 @@ def analyze_config_diff(
                 base_test_script = str((base_pkg.get("scripts") or {}).get("test", "")).strip()
                 head_test_script = str((head_pkg.get("scripts") or {}).get("test", "")).strip()
                 if head_test_script != base_test_script:
-                    if (base_test_script and not head_test_script) or NOOP_TEST_SCRIPT_RE.match(head_test_script):
+                    if (
+                        (base_test_script and not head_test_script)
+                        or NOOP_TEST_SCRIPT_RE.match(head_test_script)
+                        or TEST_SWALLOW_EXIT_RE.search(head_test_script)
+                    ):
                         findings.append(
                             Finding(
                                 rule_id=RuleCode.PG008.value,

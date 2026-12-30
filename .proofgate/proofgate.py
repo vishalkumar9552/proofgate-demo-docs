@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -49,14 +50,20 @@ OVERRIDE_RE = re.compile(
 )
 
 
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def parse_and_apply_overrides(
     findings: list[Finding],
     pr_body: str,
     author_type: str,
     base_approvals_json: str | None = None,
+    head_file_hashes: dict[str, str] | None = None,
 ) -> list[OverrideRecord]:
-    """Reject untrusted PR-body overrides; honor only maintainer-committed base-branch .proofgate-approvals.json."""
+    """Reject untrusted PR-body overrides; honor only hash-pinned base-branch .proofgate-approvals.json."""
     records: list[OverrideRecord] = []
+    head_file_hashes = head_file_hashes or {}
 
     # 1. Always reject PR-body self-overrides (untrusted contributor input)
     if pr_body:
@@ -65,13 +72,13 @@ def parse_and_apply_overrides(
             rule_id = match.group(1).strip()
             reason = match.group(2).strip()
             if is_bot:
-                rejection = "Bot accounts cannot self-approve ProofGate overrides."
+                rejection = "PR-body self-overrides are disabled for both Bot and User accounts. Use hash-pinned base-branch .proofgate-approvals.json."
             elif rule_id == RuleCode.PG008.value:
                 rejection = "PG008 (CI/agent-config tampering) cannot be overridden."
             else:
                 rejection = (
-                    "PR-body self-overrides are disabled for security: PR author type 'User' does not "
-                    "establish repository maintainer authorization. Use base-branch .proofgate-approvals.json."
+                    "PR-body self-overrides are disabled for both Bot and User accounts: PR descriptions are untrusted input. "
+                    "Use hash-pinned base-branch .proofgate-approvals.json."
                 )
             records.append(
                 OverrideRecord(
@@ -83,6 +90,8 @@ def parse_and_apply_overrides(
             )
 
     # 2. Apply trusted maintainer approvals loaded strictly from CHAINGUARD_BASE_REVISION
+    #    Each approval MUST pin both 'file' and 'head_sha256' (or 'sha256') of the exact approved file
+    #    so approvals automatically expire on any further modification (e.g. assert True).
     if base_approvals_json:
         try:
             payload = json.loads(base_approvals_json)
@@ -93,10 +102,18 @@ def parse_and_apply_overrides(
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
-            rule_id = str(entry.get("rule_id", "")).strip()
             target_file = str(entry.get("file", "")).strip()
+            expected_sha = str(entry.get("head_sha256") or entry.get("sha256") or "").strip().lower()
             reason = str(entry.get("reason", "Maintainer spec-change approval")).strip()
-            if not rule_id or rule_id == RuleCode.PG008.value:
+
+            raw_rules = entry.get("rules")
+            if isinstance(raw_rules, list):
+                rule_ids = [str(r).strip() for r in raw_rules if str(r).strip()]
+            else:
+                single = str(entry.get("rule_id", "")).strip()
+                rule_ids = [single] if single else []
+
+            for rule_id in rule_ids:
                 if rule_id == RuleCode.PG008.value:
                     records.append(
                         OverrideRecord(
@@ -106,18 +123,45 @@ def parse_and_apply_overrides(
                             rejection_reason="PG008 cannot be bypassed via approvals file.",
                         )
                     )
-                continue
-            matched_any = False
-            for f in findings:
-                if f.severity == Severity.ERROR.value and f.rule_id == rule_id:
-                    if not target_file or target_file == f.file:
+                    continue
+                if not target_file or not expected_sha:
+                    records.append(
+                        OverrideRecord(
+                            rule_id=rule_id,
+                            reason=reason,
+                            accepted=False,
+                            rejection_reason=(
+                                "Base-branch approval rejected: must specify both 'file' and 'head_sha256' "
+                                "so the approval is scoped to one exact reviewed file version."
+                            ),
+                        )
+                    )
+                    continue
+                actual_sha = head_file_hashes.get(target_file, "").lower()
+                if not actual_sha or actual_sha != expected_sha:
+                    records.append(
+                        OverrideRecord(
+                            rule_id=rule_id,
+                            reason=reason,
+                            accepted=False,
+                            rejection_reason=(
+                                f"Base-branch approval for '{target_file}' expired or mismatched "
+                                f"(expected sha256 {expected_sha[:12]}, got {actual_sha[:12] or 'missing'})."
+                            ),
+                        )
+                    )
+                    continue
+
+                matched_any = False
+                for f in findings:
+                    if f.severity == Severity.ERROR.value and f.rule_id == rule_id and f.file == target_file:
                         f.severity = Severity.WARNING.value
                         f.overridden = True
                         f.override_reason = reason
                         f.message = f"[APPROVED ON BASE BRANCH: {reason}] {f.message}"
                         matched_any = True
-            if matched_any:
-                records.append(OverrideRecord(rule_id=rule_id, reason=reason, accepted=True))
+                if matched_any:
+                    records.append(OverrideRecord(rule_id=rule_id, reason=reason, accepted=True))
 
     return records
 
@@ -264,11 +308,19 @@ def run_proofgate(
     except GitAnalysisError as exc:
         return _analysis_error_report(str(exc), base_revision=base_rev)
 
+    head_file_hashes: dict[str, str] = {}
+    for cf in changed_files:
+        if cf.status != "D":
+            h_src = get_file_at_head(repo_path, cf.path)
+            if h_src is not None:
+                head_file_hashes[cf.path] = _sha256_text(h_src)
+
     overrides = parse_and_apply_overrides(
         findings,
         pr_body=pr_body,
         author_type=author_type,
         base_approvals_json=base_approvals_json,
+        head_file_hashes=head_file_hashes,
     )
 
     if mode in {"static", "all"}:

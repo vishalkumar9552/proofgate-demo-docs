@@ -1,4 +1,7 @@
-# Require repository maintainer approval for any changes to ProofGate config, engine, or approvals
+# ProofGate protected security boundaries.
+# IMPORTANT: When copying ProofGate into another repository, replace
+# @vishalkumar9552 below with your own maintainer @username or @org/team
+# and enable GitHub Branch Protection / Ruleset "Require review from Code Owners".
 /.chainguard/ @vishalkumar9552
 /.proofgate/ @vishalkumar9552
 /.proofgate-approvals.json @vishalkumar9552

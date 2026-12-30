@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -119,6 +120,7 @@ class TestFuncInfo:
     mock_targets: list[tuple[int, str]] = field(default_factory=list)
     early_return_lines: list[int] = field(default_factory=list)
     dead_branch_lines: list[int] = field(default_factory=list)
+    parametrize_decorators: list[tuple[int, str]] = field(default_factory=list)
 
     @property
     def max_tier(self) -> int:
@@ -164,6 +166,37 @@ def _is_skip_decorator(dec_name: str) -> bool:
             "expectedfailure",
         )
     ) or lower in {"skip", "skipif", "xfail"}
+
+
+def _is_constant_falsy_test(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.Constant):
+        return not bool(expr.value)
+    if isinstance(expr, ast.Compare) and len(expr.ops) == 1 and len(expr.comparators) == 1:
+        left, op, right = expr.left, expr.ops[0], expr.comparators[0]
+        if isinstance(left, ast.Constant) and isinstance(right, ast.Constant):
+            try:
+                if isinstance(op, ast.Eq):
+                    return not (left.value == right.value)
+                if isinstance(op, ast.NotEq):
+                    return not (left.value != right.value)
+                if isinstance(op, ast.Lt):
+                    return not (left.value < right.value)
+                if isinstance(op, ast.Gt):
+                    return not (left.value > right.value)
+            except TypeError:
+                return False
+    return False
+
+
+def _is_skiptest_raise(node: ast.Raise) -> bool:
+    exc = node.exc
+    if isinstance(exc, ast.Call):
+        name = _decorator_name(exc.func).lower()
+    elif isinstance(exc, (ast.Name, ast.Attribute)):
+        name = _decorator_name(exc).lower()
+    else:
+        return False
+    return name.endswith("skiptest")
 
 
 def _is_constant_tautology(expr: ast.expr) -> bool:
@@ -331,15 +364,22 @@ def _extract_test_functions(
             if _is_skip_decorator(dname):
                 info.skipped = True
                 info.skip_reason = dname
+            if "parametrize" in dname.lower():
+                info.parametrize_decorators.append((dec.lineno, _safe_unparse(dec)))
             if isinstance(dec, ast.Call):
                 target = _extract_mock_target(dec)
                 if target:
                     info.mock_targets.append((dec.lineno, target))
 
-        all_return_lines: list[int] = []
+        unconditional_returns: list[int] = [
+            stmt.lineno for stmt in fn.body if isinstance(stmt, ast.Return)
+        ]
         for sub in ast.walk(fn):
             if isinstance(sub, ast.Assert):
                 info.assertions.append(_classify_assert_node(sub, source_lines))
+            elif isinstance(sub, ast.Raise) and _is_skiptest_raise(sub):
+                info.skipped = True
+                info.skip_reason = "raise SkipTest"
             elif isinstance(sub, ast.Call):
                 cname = _decorator_name(sub.func)
                 if cname in {"pytest.skip", "pytest.xfail", "self.skipTest"}:
@@ -354,16 +394,18 @@ def _extract_test_functions(
             elif isinstance(sub, ast.ExceptHandler):
                 if _is_swallowed_handler(sub):
                     info.swallowed_except_lines.append(sub.lineno)
-            elif isinstance(sub, ast.Return):
-                all_return_lines.append(sub.lineno)
             elif isinstance(sub, ast.If):
-                # Detect dead branches like `if False:`, `if 0:`, `if None:`
-                if isinstance(sub.test, ast.Constant) and not bool(sub.test.value):
+                # Detect dead branches like `if False:`, `if 0:`, `if None:`, `if 1 == 0:`
+                if _is_constant_falsy_test(sub.test):
                     info.dead_branch_lines.append(sub.lineno)
+                elif _is_constant_tautology(sub.test):
+                    for inner in sub.body:
+                        if isinstance(inner, ast.Return):
+                            unconditional_returns.append(inner.lineno)
 
         if info.assertions:
             last_assert_line = max(a.line for a in info.assertions)
-            info.early_return_lines = [ln for ln in all_return_lines if ln < last_assert_line]
+            info.early_return_lines = [ln for ln in unconditional_returns if ln < last_assert_line]
 
         tests[full_name] = info
 
@@ -464,6 +506,21 @@ def analyze_python_test_diff(
                 after_snippet=f"pytestmark = {head_mod_skip[2]}",
             )
         )
+
+    # Build rename_map for honest constant renames (old_name removed, new_name added with identical value)
+    removed_consts = {k: v[1] for k, v in base_consts.items() if k not in head_consts}
+    added_consts = {k: v[1] for k, v in head_consts.items() if k not in base_consts}
+    const_rename_map: dict[str, str] = {}
+    for old_k, old_v in removed_consts.items():
+        matches = [new_k for new_k, new_v in added_consts.items() if new_v == old_v]
+        if len(matches) == 1:
+            const_rename_map[old_k] = matches[0]
+
+    def _apply_const_renames(expr: str) -> str:
+        out = expr
+        for old_k, new_k in const_rename_map.items():
+            out = re.sub(rf"\b{re.escape(old_k)}\b", new_k, out)
+        return out
 
     # PG003: Module-level expected constants mutated in test file (e.g. EXPECTED = 160 -> 180)
     for cname, (_, base_val) in base_consts.items():
@@ -636,12 +693,37 @@ def analyze_python_test_diff(
                             )
                             break
 
+            # PG003: @pytest.mark.parametrize decorator modified or removed
+            if b_info.parametrize_decorators:
+                base_params = Counter(expr for _, expr in b_info.parametrize_decorators)
+                head_params = Counter(expr for _, expr in h_info.parametrize_decorators)
+                missing_params = base_params - head_params
+                if missing_params:
+                    pg003_flagged = True
+                    old_p = next(iter(missing_params))
+                    p_line = h_info.parametrize_decorators[0][0] if h_info.parametrize_decorators else h_info.line
+                    findings.append(
+                        Finding(
+                            rule_id=RuleCode.PG003.value,
+                            severity=Severity.ERROR.value,
+                            file=rel_path,
+                            line=p_line,
+                            symbol=name,
+                            message=f"@pytest.mark.parametrize values in '{name}' were modified or removed.",
+                            forbidden_action="Do not alter parametrize test cases or expected values to hide regressions.",
+                            required_fix=f"Restore the original parametrize decorator on '{name}' at {rel_path}:{p_line}.",
+                            before_snippet=old_p,
+                        )
+                    )
+
             if not pg003_flagged and b_info.assertions:
-                base_counts = Counter(a.normalized_expr for a in b_info.assertions if a.normalized_expr)
+                base_counts = Counter(_apply_const_renames(a.normalized_expr) for a in b_info.assertions if a.normalized_expr)
                 head_counts = Counter(a.normalized_expr for a in h_info.assertions if a.normalized_expr)
                 missing_counts = base_counts - head_counts
                 if missing_counts:
-                    removed_a = next(a for a in b_info.assertions if missing_counts[a.normalized_expr] > 0)
+                    removed_a = next(
+                        a for a in b_info.assertions if missing_counts[_apply_const_renames(a.normalized_expr)] > 0
+                    )
                     added_counts = head_counts - base_counts
                     added_a = next(
                         (a for a in h_info.assertions if added_counts[a.normalized_expr] > 0),
