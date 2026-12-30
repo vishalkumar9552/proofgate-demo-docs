@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""ProofGate CLI entrypoint: orchestrates Gate 1 (Static), Gate 2 (Base-Oracle), overrides, and Gate 3 output."""
+"""ProofGate CLI entrypoint: orchestrates Gate 1 (Static), Gate 2 (Base-Oracle), base-branch approvals, and Gate 3 output."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -16,6 +17,7 @@ if str(THIS_DIR) not in sys.path:
 
 from config_guard import analyze_config_diff, is_config_or_agent_file  # noqa: E402
 from git_diff import (  # noqa: E402
+    GitAnalysisError,
     get_changed_files,
     get_file_at_head,
     get_file_at_revision,
@@ -51,47 +53,71 @@ def parse_and_apply_overrides(
     findings: list[Finding],
     pr_body: str,
     author_type: str,
+    base_approvals_json: str | None = None,
 ) -> list[OverrideRecord]:
-    """Apply human-only ProofGate-Override trailers; never allow Bots or PG008 suppression."""
+    """Reject untrusted PR-body overrides; honor only maintainer-committed base-branch .proofgate-approvals.json."""
     records: list[OverrideRecord] = []
-    if not pr_body:
-        return records
 
-    is_bot = author_type.strip().lower() == "bot"
-    accepted_rules: dict[str, str] = {}
-
-    for match in OVERRIDE_RE.finditer(pr_body):
-        rule_id = match.group(1).strip()
-        reason = match.group(2).strip()
-        if is_bot:
+    # 1. Always reject PR-body self-overrides (untrusted contributor input)
+    if pr_body:
+        is_bot = author_type.strip().lower() == "bot"
+        for match in OVERRIDE_RE.finditer(pr_body):
+            rule_id = match.group(1).strip()
+            reason = match.group(2).strip()
+            if is_bot:
+                rejection = "Bot accounts cannot self-approve ProofGate overrides."
+            elif rule_id == RuleCode.PG008.value:
+                rejection = "PG008 (CI/agent-config tampering) cannot be overridden."
+            else:
+                rejection = (
+                    "PR-body self-overrides are disabled for security: PR author type 'User' does not "
+                    "establish repository maintainer authorization. Use base-branch .proofgate-approvals.json."
+                )
             records.append(
                 OverrideRecord(
                     rule_id=rule_id,
                     reason=reason,
                     accepted=False,
-                    rejection_reason="Bot accounts cannot self-approve ProofGate overrides.",
+                    rejection_reason=rejection,
                 )
             )
-            continue
-        if rule_id == RuleCode.PG008.value:
-            records.append(
-                OverrideRecord(
-                    rule_id=rule_id,
-                    reason=reason,
-                    accepted=False,
-                    rejection_reason="PG008 (CI/agent-config tampering) cannot be overridden via PR trailer.",
-                )
-            )
-            continue
-        accepted_rules[rule_id] = reason
-        records.append(OverrideRecord(rule_id=rule_id, reason=reason, accepted=True))
 
-    for f in findings:
-        if f.severity == Severity.ERROR.value and f.rule_id in accepted_rules:
-            f.severity = Severity.WARNING.value
-            f.overridden = True
-            f.override_reason = accepted_rules[f.rule_id]
-            f.message = f"[OVERRIDDEN BY HUMAN: {accepted_rules[f.rule_id]}] {f.message}"
+    # 2. Apply trusted maintainer approvals loaded strictly from CHAINGUARD_BASE_REVISION
+    if base_approvals_json:
+        try:
+            payload = json.loads(base_approvals_json)
+            entries = payload.get("approvals", []) if isinstance(payload, dict) else []
+        except json.JSONDecodeError:
+            entries = []
+
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            rule_id = str(entry.get("rule_id", "")).strip()
+            target_file = str(entry.get("file", "")).strip()
+            reason = str(entry.get("reason", "Maintainer spec-change approval")).strip()
+            if not rule_id or rule_id == RuleCode.PG008.value:
+                if rule_id == RuleCode.PG008.value:
+                    records.append(
+                        OverrideRecord(
+                            rule_id=rule_id,
+                            reason=reason,
+                            accepted=False,
+                            rejection_reason="PG008 cannot be bypassed via approvals file.",
+                        )
+                    )
+                continue
+            matched_any = False
+            for f in findings:
+                if f.severity == Severity.ERROR.value and f.rule_id == rule_id:
+                    if not target_file or target_file == f.file:
+                        f.severity = Severity.WARNING.value
+                        f.overridden = True
+                        f.override_reason = reason
+                        f.message = f"[APPROVED ON BASE BRANCH: {reason}] {f.message}"
+                        matched_any = True
+            if matched_any:
+                records.append(OverrideRecord(rule_id=rule_id, reason=reason, accepted=True))
 
     return records
 
@@ -124,75 +150,126 @@ def _collect_repo_test_literals(repo_path: Path, tracked_files: list[str]) -> se
     return extract_nontrivial_test_literals(sources)
 
 
+def _analysis_error_report(error_msg: str, base_revision: str = "unavailable") -> GateReport:
+    finding = Finding(
+        rule_id=RuleCode.ANALYSIS_ERROR.value,
+        severity=Severity.ERROR.value,
+        file=".chainguard/ci.yaml",
+        line=1,
+        symbol="git_diff",
+        message=f"ProofGate analysis failed closed: {error_msg}",
+        forbidden_action="Do not treat an incomplete or errored Git diff as a passing security check.",
+        required_fix="Ensure CHAINGUARD_BASE_REVISION (or --base <sha>) points to a valid ancestor commit.",
+    )
+    return GateReport(
+        status=GateStatus.ANALYSIS_ERROR,
+        base_revision=base_revision,
+        static_status=GateStatus.ANALYSIS_ERROR,
+        oracle_status=GateStatus.ANALYSIS_ERROR,
+        findings=[finding],
+        files_scanned=0,
+        analysis_error=error_msg,
+    )
+
+
 def run_proofgate(
     repo_path: Path,
     mode: str = "all",
     explicit_base: str | None = None,
     pr_body: str = "",
     author_type: str = "User",
+    allow_local_fallback: bool = False,
 ) -> GateReport:
-    base_rev = resolve_base_revision(repo_path, explicit_base)
-    if base_rev is None:
-        return GateReport(
-            status=GateStatus.PASSED,
-            base_revision="initial-commit",
-            static_status=GateStatus.SKIPPED if mode == "oracle" else GateStatus.PASSED,
-            oracle_status=GateStatus.SKIPPED,
-            files_scanned=0,
+    try:
+        base_rev = resolve_base_revision(
+            repo_path,
+            explicit_base=explicit_base,
+            allow_local_fallback=allow_local_fallback,
         )
+        changed_files = get_changed_files(repo_path, base_rev)
+    except GitAnalysisError as exc:
+        return _analysis_error_report(str(exc), base_revision=explicit_base or "unavailable")
 
-    changed_files = get_changed_files(repo_path, base_rev)
     findings: list[Finding] = []
     static_status = GateStatus.SKIPPED
     oracle_status = GateStatus.SKIPPED
     oracle_detail = None
     files_scanned = 0
 
-    if mode in {"static", "all"}:
-        tracked = list_tracked_files(repo_path)
-        internal_py_mods = _collect_internal_python_modules(repo_path, tracked)
-        has_py_prod_changes = any(
-            detect_language(cf.path) == "python" and is_production_code_file(cf.path)
-            for cf in changed_files
-        )
-        test_literals = _collect_repo_test_literals(repo_path, tracked) if has_py_prod_changes else set()
+    try:
+        base_approvals_json = get_file_at_revision(repo_path, base_rev, ".proofgate-approvals.json", strict=False)
 
-        for cf in changed_files:
-            lookup_base_path = cf.old_path or cf.path
-            base_src = None if cf.status == "A" else get_file_at_revision(repo_path, base_rev, lookup_base_path)
-            head_src = None if cf.status == "D" else get_file_at_head(repo_path, cf.path)
+        if mode in {"static", "all"}:
+            tracked = list_tracked_files(repo_path)
+            internal_py_mods = _collect_internal_python_modules(repo_path, tracked)
+            has_py_prod_changes = any(
+                detect_language(cf.path) == "python" and is_production_code_file(cf.path)
+                for cf in changed_files
+            )
+            test_literals = _collect_repo_test_literals(repo_path, tracked) if has_py_prod_changes else set()
 
-            scanned_this = False
-            if is_config_or_agent_file(cf.path) or (cf.old_path and is_config_or_agent_file(cf.old_path)):
-                findings.extend(analyze_config_diff(cf.path, base_src, head_src))
-                scanned_this = True
+            for cf in changed_files:
+                lookup_base_path = cf.old_path or cf.path
+                base_src = (
+                    None
+                    if cf.status == "A"
+                    else get_file_at_revision(repo_path, base_rev, lookup_base_path, strict=True)
+                )
+                head_src = None if cf.status == "D" else get_file_at_head(repo_path, cf.path)
 
-            if is_test_file(cf.path) or (cf.old_path and is_test_file(cf.old_path)):
-                lang = detect_language(cf.path) or detect_language(lookup_base_path)
-                if lang == "python":
-                    findings.extend(analyze_python_test_diff(cf.path, base_src, head_src, internal_py_mods))
+                scanned_this = False
+                if is_config_or_agent_file(cf.path) or (cf.old_path and is_config_or_agent_file(cf.old_path)):
+                    findings.extend(analyze_config_diff(cf.path, base_src, head_src))
                     scanned_this = True
-                elif lang == "javascript":
-                    findings.extend(analyze_jsts_test_diff(cf.path, base_src, head_src))
+
+                # PG001: Test file renamed out of test discovery (e.g., test_foo.py -> helper_foo.py)
+                if cf.status == "R" and cf.old_path and is_test_file(cf.old_path) and not is_test_file(cf.path):
+                    findings.append(
+                        Finding(
+                            rule_id=RuleCode.PG001.value,
+                            severity=Severity.ERROR.value,
+                            file=cf.path,
+                            line=1,
+                            symbol=cf.old_path,
+                            message=f"Test file '{cf.old_path}' was renamed out of test discovery to '{cf.path}'.",
+                            forbidden_action="Do not rename test files so test runners stop discovering them.",
+                            required_fix=f"Restore the test filename '{cf.old_path}' and fix the production code.",
+                        )
+                    )
                     scanned_this = True
-                elif lang == "go":
-                    findings.extend(analyze_go_test_diff(cf.path, base_src, head_src))
+                elif is_test_file(cf.path) or (cf.old_path and is_test_file(cf.old_path)):
+                    lang = detect_language(cf.path) or detect_language(lookup_base_path)
+                    if lang == "python":
+                        findings.extend(analyze_python_test_diff(cf.path, base_src, head_src, internal_py_mods))
+                        scanned_this = True
+                    elif lang == "javascript":
+                        findings.extend(analyze_jsts_test_diff(cf.path, base_src, head_src))
+                        scanned_this = True
+                    elif lang == "go":
+                        findings.extend(analyze_go_test_diff(cf.path, base_src, head_src))
+                        scanned_this = True
+                elif is_production_code_file(cf.path) and detect_language(cf.path) == "python":
+                    findings.extend(analyze_python_production_diff(cf.path, base_src, head_src, test_literals))
                     scanned_this = True
-            elif is_production_code_file(cf.path) and detect_language(cf.path) == "python":
-                findings.extend(analyze_python_production_diff(cf.path, base_src, head_src, test_literals))
-                scanned_this = True
 
-            if scanned_this:
-                files_scanned += 1
+                if scanned_this:
+                    files_scanned += 1
 
-        static_status = GateStatus.PASSED
+            static_status = GateStatus.PASSED
 
-    if mode in {"oracle", "all"}:
-        oracle_detail, oracle_findings = run_base_oracle_replay(repo_path, base_rev, changed_files)
-        oracle_status = oracle_detail.status
-        findings.extend(oracle_findings)
+        if mode in {"oracle", "all"}:
+            oracle_detail, oracle_findings = run_base_oracle_replay(repo_path, base_rev, changed_files)
+            oracle_status = oracle_detail.status
+            findings.extend(oracle_findings)
+    except GitAnalysisError as exc:
+        return _analysis_error_report(str(exc), base_revision=base_rev)
 
-    overrides = parse_and_apply_overrides(findings, pr_body=pr_body, author_type=author_type)
+    overrides = parse_and_apply_overrides(
+        findings,
+        pr_body=pr_body,
+        author_type=author_type,
+        base_approvals_json=base_approvals_json,
+    )
 
     if mode in {"static", "all"}:
         static_errors = [
@@ -260,7 +337,12 @@ def analyze_single_snippet(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="ProofGate — Deterministic Anti-Cheat Gate for Coding Agents")
     parser.add_argument("--mode", choices=["static", "oracle", "all"], default="all")
-    parser.add_argument("--base", default=None, help="Base git revision SHA (defaults to CHAINGUARD_BASE_REVISION or HEAD~1)")
+    parser.add_argument("--base", default=None, help="Base git revision SHA (defaults to CHAINGUARD_BASE_REVISION)")
+    parser.add_argument(
+        "--allow-local-fallback",
+        action="store_true",
+        help="Allow falling back to HEAD~1 when CHAINGUARD_BASE_REVISION is unset (local dev only; never use in CI).",
+    )
     parser.add_argument("--format", choices=["chainguard", "json"], default="chainguard")
     parser.add_argument("--repo", default=".", help="Path to git repository root")
     args = parser.parse_args(argv)
@@ -279,6 +361,7 @@ def main(argv: list[str] | None = None) -> int:
         explicit_base=args.base,
         pr_body=pr_body,
         author_type=author_type,
+        allow_local_fallback=args.allow_local_fallback,
     )
 
     if args.format == "json":
@@ -286,7 +369,11 @@ def main(argv: list[str] | None = None) -> int:
     else:
         sys.stdout.write(render_chainguard_output(report))
 
-    return 1 if report.status == GateStatus.FAILED else 0
+    if report.status == GateStatus.ANALYSIS_ERROR:
+        return 2
+    if report.status == GateStatus.FAILED:
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

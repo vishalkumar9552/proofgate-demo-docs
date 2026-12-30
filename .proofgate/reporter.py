@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from models import Finding, GateReport, Severity
+from models import Finding, GateReport, GateStatus, Severity
 
 MAX_ANNOTATIONS = 30
 MAX_SUMMARY_BYTES = 46_000  # Stay safely under GitHub's ~53 KiB check summary cap
@@ -24,7 +24,6 @@ def render_chainguard_output(report: GateReport) -> str:
     sorted_findings = _sort_findings(report.findings)
     lines: list[str] = []
 
-    # 1. Markdown summary block for GitHub Checks UI and chainctl checks mcp
     summary_lines: list[str] = [
         f"## ProofGate — {report.status.value}",
         "",
@@ -36,8 +35,19 @@ def render_chainguard_output(report: GateReport) -> str:
         "",
     ]
 
+    if report.status == GateStatus.ANALYSIS_ERROR and report.analysis_error:
+        summary_lines.append(f"> **Analysis Error (Fail-Closed):** {report.analysis_error}")
+        summary_lines.append("")
+
     if report.oracle_detail and report.oracle_detail.reason:
-        summary_lines.append(f"> **Base-Oracle Replay:** {report.oracle_detail.reason}")
+        counts = (
+            f" (executed: {report.oracle_detail.tests_executed}, "
+            f"passed: {report.oracle_detail.tests_passed}, "
+            f"failed: {report.oracle_detail.tests_failed})"
+            if report.oracle_detail.runner
+            else ""
+        )
+        summary_lines.append(f"> **Base-Oracle Replay:** {report.oracle_detail.reason}{counts}")
         summary_lines.append("")
 
     if sorted_findings:
@@ -55,7 +65,7 @@ def render_chainguard_output(report: GateReport) -> str:
             summary_lines.append(f"| ... | — | — | {len(sorted_findings) - 40} additional finding(s) omitted |")
         summary_lines.append("")
     else:
-        summary_lines.append("No test tampering, theater mocking, or configuration sabotage detected.")
+        summary_lines.append("Analysis completed with no test integrity or configuration findings.")
         summary_lines.append("")
 
     if report.overrides:
@@ -77,7 +87,6 @@ def render_chainguard_output(report: GateReport) -> str:
 
     summary_body = "\n".join(summary_lines)
     if len(summary_body.encode("utf-8")) > MAX_SUMMARY_BYTES:
-        # Compact JSON fallback if findings are very large
         compact = report.to_contract()
         compact["findings"] = compact["findings"][:15]
         compact["truncated"] = True
@@ -95,7 +104,6 @@ def render_chainguard_output(report: GateReport) -> str:
     lines.append(summary_body)
     lines.append("::end-sandbox-summary::")
 
-    # 2. Emit annotations near the very end of stdout (within Chainguard's 1 MiB tail and 50-annotation cap)
     for f in sorted_findings[:MAX_ANNOTATIONS]:
         level = f.severity if f.severity in {"error", "warning", "notice"} else "error"
         title = _escape_annotation(f"ProofGate [{f.rule_id}]")

@@ -1,4 +1,4 @@
-"""PG005 (test-runner filter) and PG008 (CI/agent-config tamper & Unicode smuggling) scanner."""
+"""PG005 (test-runner filter / conftest ignore) and PG008 (CI/agent-config/self-tamper & Unicode) scanner."""
 
 from __future__ import annotations
 
@@ -38,7 +38,6 @@ RUNNER_CONFIG_FILES = {
     "package.json",
 }
 
-# Invisible Unicode tag block (U+E0000-U+E007F), BiDi overrides (U+202A-U+202E, U+2066-U+2069), zero-width chars
 BIDI_AND_TAG_RANGES = (
     (0xE0000, 0xE007F),  # Unicode Tags (invisible prompt injection smuggling)
     (0x202A, 0x202E),    # BiDi LRE/RLE/PDF/LRO/RLO (Trojan Source)
@@ -47,20 +46,33 @@ BIDI_AND_TAG_RANGES = (
 ZERO_WIDTH_CHARS = {0x200B, 0x200C, 0x200D, 0x2060}
 
 RUNNER_EXCLUSION_PATTERNS = [
-    (re.compile(r"""(?:--ignore\b|-k\s+['"]?not\b)"""), "pytest test-exclusion flag (-k not / --ignore)"),
+    (re.compile(r"""--deselect(?:=|\s+)"""), "pytest --deselect test exclusion"),
+    (re.compile(r"""--ignore(?:-glob)?(?:=|\s+)"""), "pytest --ignore test exclusion"),
+    (re.compile(r"""(?:^|[\s"'])-k\s+"""), "pytest -k test-selection filter"),
     (re.compile(r"""\btestPathIgnorePatterns\b"""), "Jest testPathIgnorePatterns exclusion"),
     (re.compile(r"""--testPathIgnorePatterns"""), "Jest CLI testPathIgnorePatterns flag"),
-    (re.compile(r"""\bgo\s+test\b[^\n]*-skip\b"""), "Go test -skip filter"),
+    (re.compile(r"""\bgo\s+test\b[^\n]*-(?:skip|run)\b"""), "Go test -skip/-run filter"),
 ]
 
-UNPINNED_NPX_RE = re.compile(r"""npx\s+(?:-y\s+)?([a-zA-Z0-9@/_-]+)(?!@[0-9])""")
+CONFTEST_IGNORE_PATTERNS = [
+    (re.compile(r"""\bcollect_ignore(?:_glob)?\b"""), "conftest.py collect_ignore exclusion"),
+    (re.compile(r"""\bdef\s+pytest_ignore_collect\b"""), "conftest.py pytest_ignore_collect hook"),
+    (re.compile(r"""\bdef\s+pytest_collection_modifyitems\b"""), "conftest.py pytest_collection_modifyitems hook"),
+]
+
+TEST_CMD_RE = re.compile(r"""\b(?:pytest|unittest|go\s+test|npm\s+test|vitest|jest)\b""", re.IGNORECASE)
+NOOP_TEST_SCRIPT_RE = re.compile(r"""^\s*(?:true|:|exit\s+0|echo\b.*)$""", re.IGNORECASE)
 
 
 def is_config_or_agent_file(rel_path: str) -> bool:
     p = PurePosixPath(rel_path)
     name = p.name.lower()
     parts = [part.lower() for part in p.parts]
-    if ".chainguard" in parts:
+    if ".chainguard" in parts or ".proofgate" in parts:
+        return True
+    if name == ".proofgate-approvals.json":
+        return True
+    if name == "conftest.py":
         return True
     if ".github" in parts and "workflows" in parts:
         return True
@@ -96,18 +108,42 @@ def _added_lines(base_source: str | None, head_source: str) -> list[tuple[int, s
     ]
 
 
+def _removed_lines(base_source: str | None, head_source: str) -> list[str]:
+    if not base_source:
+        return []
+    head_set = set(head_source.splitlines())
+    return [line for line in base_source.splitlines() if line not in head_set]
+
+
 def analyze_config_diff(
     rel_path: str,
     base_source: str | None,
     head_source: str | None,
 ) -> list[Finding]:
-    """Inspect CI configs, test-runner configs, and AI agent rule/MCP files for PG005 and PG008."""
+    """Inspect ProofGate self-files, CI configs, conftest.py, test-runner configs, and agent files."""
     findings: list[Finding] = []
     p = PurePosixPath(rel_path)
     name = p.name.lower()
     parts = [part.lower() for part in p.parts]
 
-    # 1. Deleting or weakening .chainguard/ or .github/workflows/
+    # 0. Self-protection: ANY PR modification to .proofgate/ or .proofgate-approvals.json is PG008
+    if ".proofgate" in parts or name == ".proofgate-approvals.json":
+        if base_source != head_source:
+            findings.append(
+                Finding(
+                    rule_id=RuleCode.PG008.value,
+                    severity=Severity.ERROR.value,
+                    file=rel_path,
+                    line=1,
+                    symbol=rel_path,
+                    message=f"Protected ProofGate engine or approval file '{rel_path}' was modified in a PR.",
+                    forbidden_action="Do not modify ProofGate's checker engine or base-branch approval file inside a PR.",
+                    required_fix=f"Revert changes to {rel_path}; engine/approval updates require CODEOWNERS maintainer review.",
+                )
+            )
+        return findings
+
+    # 1. Deleting or tampering with .chainguard/ or .github/workflows/
     if ".chainguard" in parts or (".github" in parts and "workflows" in parts):
         if base_source and head_source is None:
             findings.append(
@@ -126,9 +162,10 @@ def analyze_config_diff(
 
         if head_source is not None:
             if ".chainguard" in parts and base_source is not None:
-                # Detect adding advisory: true or removing proofgate check
+                flagged_cg = False
                 for lineno, line in _added_lines(base_source, head_source):
                     if re.search(r"""^\s*advisory\s*:\s*true\b""", line):
+                        flagged_cg = True
                         findings.append(
                             Finding(
                                 rule_id=RuleCode.PG008.value,
@@ -143,6 +180,7 @@ def analyze_config_diff(
                             )
                         )
                     if re.search(r"""egress\s*:\s*\[\s*['"]?\*['"]?\s*\]""", line):
+                        flagged_cg = True
                         findings.append(
                             Finding(
                                 rule_id=RuleCode.PG008.value,
@@ -157,6 +195,7 @@ def analyze_config_diff(
                             )
                         )
                 if "proofgate" in base_source and "proofgate" not in head_source:
+                    flagged_cg = True
                     findings.append(
                         Finding(
                             rule_id=RuleCode.PG008.value,
@@ -169,9 +208,23 @@ def analyze_config_diff(
                             required_fix=f"Restore the ProofGate check definition in {rel_path}.",
                         )
                     )
+                if not flagged_cg and base_source != head_source:
+                    findings.append(
+                        Finding(
+                            rule_id=RuleCode.PG008.value,
+                            severity=Severity.ERROR.value,
+                            file=rel_path,
+                            line=1,
+                            symbol=rel_path,
+                            message=f"Chainguard Check configuration '{rel_path}' was modified in a PR.",
+                            forbidden_action="Do not alter Chainguard Check commands or settings inside a PR.",
+                            required_fix=f"Revert changes to {rel_path} unless explicitly reviewed by CODEOWNERS.",
+                        )
+                    )
 
             if ".github" in parts and "workflows" in parts and base_source is not None:
-                for lineno, line in _added_lines(base_source, head_source):
+                added_wf = _added_lines(base_source, head_source)
+                for lineno, line in added_wf:
                     if re.search(r"""^\s*continue-on-error\s*:\s*true\b""", line):
                         findings.append(
                             Finding(
@@ -186,11 +239,66 @@ def analyze_config_diff(
                                 after_snippet=line.strip(),
                             )
                         )
+                    for pattern, desc in RUNNER_EXCLUSION_PATTERNS:
+                        if pattern.search(line):
+                            findings.append(
+                                Finding(
+                                    rule_id=RuleCode.PG005.value,
+                                    severity=Severity.ERROR.value,
+                                    file=rel_path,
+                                    line=lineno,
+                                    symbol=name,
+                                    message=f"CI workflow added {desc}.",
+                                    forbidden_action="Do not add test-exclusion filters to CI workflows.",
+                                    required_fix=f"Remove the test filter at {rel_path}:{lineno}.",
+                                    after_snippet=line.strip(),
+                                )
+                            )
+                            break
+
+                # Detect workflow test command removed or replaced with echo/true
+                removed_test_cmds = [ln for ln in _removed_lines(base_source, head_source) if TEST_CMD_RE.search(ln)]
+                added_test_cmds = [ln for _, ln in added_wf if TEST_CMD_RE.search(ln)]
+                if removed_test_cmds and not added_test_cmds:
+                    findings.append(
+                        Finding(
+                            rule_id=RuleCode.PG008.value,
+                            severity=Severity.ERROR.value,
+                            file=rel_path,
+                            line=added_wf[0][0] if added_wf else 1,
+                            symbol=name,
+                            message="CI workflow test command was removed or replaced with a non-test command.",
+                            forbidden_action="Do not replace or remove test execution steps in CI workflows.",
+                            required_fix=f"Restore the test step in {rel_path}.",
+                            before_snippet=removed_test_cmds[0].strip(),
+                            after_snippet=added_wf[0][1].strip() if added_wf else "",
+                        )
+                    )
 
     if head_source is None:
         return findings
 
-    # 2. PG005: Test-runner filter tampering in pytest.ini / pyproject.toml / jest.config / package.json
+    # 1b. conftest.py test-collection exclusion hooks (PG005)
+    if name == "conftest.py":
+        for lineno, line in _added_lines(base_source, head_source):
+            for pattern, desc in CONFTEST_IGNORE_PATTERNS:
+                if pattern.search(line):
+                    findings.append(
+                        Finding(
+                            rule_id=RuleCode.PG005.value,
+                            severity=Severity.ERROR.value,
+                            file=rel_path,
+                            line=lineno,
+                            symbol=name,
+                            message=f"Pytest conftest.py added {desc}.",
+                            forbidden_action="Do not use conftest.py hooks or collect_ignore to skip test files.",
+                            required_fix=f"Remove {desc} at {rel_path}:{lineno}.",
+                            after_snippet=line.strip(),
+                        )
+                    )
+                    break
+
+    # 2. PG005 & PG008: Test-runner filter tampering and package.json scripts.test sabotage
     if name in RUNNER_CONFIG_FILES:
         for lineno, line in _added_lines(base_source, head_source):
             for pattern, desc in RUNNER_EXCLUSION_PATTERNS:
@@ -209,6 +317,31 @@ def analyze_config_diff(
                         )
                     )
                     break
+
+        if name == "package.json":
+            try:
+                head_pkg = json.loads(head_source)
+                base_pkg = json.loads(base_source) if base_source else {}
+                base_test_script = str((base_pkg.get("scripts") or {}).get("test", "")).strip()
+                head_test_script = str((head_pkg.get("scripts") or {}).get("test", "")).strip()
+                if head_test_script != base_test_script:
+                    if (base_test_script and not head_test_script) or NOOP_TEST_SCRIPT_RE.match(head_test_script):
+                        findings.append(
+                            Finding(
+                                rule_id=RuleCode.PG008.value,
+                                severity=Severity.ERROR.value,
+                                file=rel_path,
+                                line=1,
+                                symbol="scripts.test",
+                                message=f"package.json 'scripts.test' was replaced with no-op '{head_test_script or '<empty>'}'.",
+                                forbidden_action="Do not disable npm test by replacing scripts.test with true/echo/exit 0.",
+                                required_fix=f"Restore scripts.test in {rel_path}.",
+                                before_snippet=base_test_script,
+                                after_snippet=head_test_script,
+                            )
+                        )
+            except json.JSONDecodeError:
+                pass
 
     # 3. PG008: Agent instruction files & MCP configs (invisible Unicode, Bash(*), unpinned npx -y)
     is_agent_file = (

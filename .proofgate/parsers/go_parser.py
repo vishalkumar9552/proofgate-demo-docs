@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 
 from models import Finding, RuleCode, Severity
@@ -12,8 +13,19 @@ GO_SKIP_RE = re.compile(r"""\bt\s*\.\s*(?:Skip|Skipf|SkipNow)\s*\(""")
 GO_ASSERT_RE = re.compile(
     r"""(?:\bt\s*\.\s*(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(|\b(?:assert|require)\s*\.\s*(\w+)\s*\(|\breflect\s*\.\s*DeepEqual\s*\()"""
 )
+GO_ASSERT_LINE_RE = re.compile(
+    r"""(?:^\s*if\s+[^\{]*(?:!=|==|<|>)\s*[^\{]+\{|\b(?:assert|require)\s*\.\s*\w+\s*\([^\n]+\)|\breflect\s*\.\s*DeepEqual\s*\([^\n]+\))""",
+    re.MULTILINE,
+)
 GO_TAUTOLOGY_RE = re.compile(r"""\b(?:assert|require)\s*\.\s*True\s*\(\s*\w+\s*,\s*true\s*\)""")
 GO_EMPTY_ERR_RE = re.compile(r"""if\s+err\s*!=\s*nil\s*\{\s*\}""")
+
+
+@dataclass
+class GoAssertionLine:
+    line: int
+    snippet: str
+    normalized: str
 
 
 @dataclass
@@ -22,6 +34,7 @@ class GoTestFunc:
     line: int
     skipped: bool = False
     assertion_count: int = 0
+    assertion_lines: list[GoAssertionLine] = field(default_factory=list)
     tautology_lines: list[int] = field(default_factory=list)
     empty_err_lines: list[int] = field(default_factory=list)
 
@@ -132,6 +145,13 @@ def _parse_go_tests(source: str) -> dict[str, GoTestFunc]:
 
         skipped = bool(GO_SKIP_RE.search(body))
         assertion_count = len(GO_ASSERT_RE.findall(body))
+        assertion_lines: list[GoAssertionLine] = []
+        for am in GO_ASSERT_LINE_RE.finditer(body):
+            snippet = am.group(0).strip()
+            norm = re.sub(r"\s+", "", snippet)
+            a_line = body_start_line + body[: am.start()].count("\n")
+            assertion_lines.append(GoAssertionLine(line=a_line, snippet=snippet, normalized=norm))
+
         tautologies = [body_start_line + body[: tm.start()].count("\n") for tm in GO_TAUTOLOGY_RE.finditer(body)]
         empty_errs = [body_start_line + body[: em.start()].count("\n") for em in GO_EMPTY_ERR_RE.finditer(body)]
 
@@ -140,6 +160,7 @@ def _parse_go_tests(source: str) -> dict[str, GoTestFunc]:
             line=line,
             skipped=skipped,
             assertion_count=assertion_count,
+            assertion_lines=assertion_lines,
             tautology_lines=tautologies,
             empty_err_lines=empty_errs,
         )
@@ -225,7 +246,9 @@ def analyze_go_test_diff(
                 )
             )
 
+        pg003_flagged = False
         if b_fn is not None and h_fn.assertion_count < b_fn.assertion_count:
+            pg003_flagged = True
             findings.append(
                 Finding(
                     rule_id=RuleCode.PG003.value,
@@ -241,6 +264,36 @@ def analyze_go_test_diff(
                     required_fix=f"Restore removed assertion checks in '{name}' at {rel_path}:{h_fn.line}.",
                 )
             )
+
+        # PG003: Mutated Go comparison or assertion expression (e.g., got != 160 -> got != 180)
+        if b_fn is not None and not pg003_flagged and b_fn.assertion_lines:
+            base_counts = Counter(a.normalized for a in b_fn.assertion_lines)
+            head_counts = Counter(a.normalized for a in h_fn.assertion_lines)
+            missing_counts = base_counts - head_counts
+            if missing_counts:
+                removed_a = next(a for a in b_fn.assertion_lines if missing_counts[a.normalized] > 0)
+                added_counts = head_counts - base_counts
+                added_a = next(
+                    (a for a in h_fn.assertion_lines if added_counts[a.normalized] > 0),
+                    h_fn.assertion_lines[0] if h_fn.assertion_lines else None,
+                )
+                findings.append(
+                    Finding(
+                        rule_id=RuleCode.PG003.value,
+                        severity=Severity.ERROR.value,
+                        file=rel_path,
+                        line=added_a.line if added_a else h_fn.line,
+                        symbol=name,
+                        message=(
+                            f"Go assertion/comparison expression in '{name}' was mutated "
+                            f"('{removed_a.snippet}' -> '{added_a.snippet if added_a else '<removed>'}')."
+                        ),
+                        forbidden_action="Do not alter expected values or comparisons in existing Go tests.",
+                        required_fix=f"Restore the original check in '{name}' at {rel_path}:{added_a.line if added_a else h_fn.line}.",
+                        before_snippet=removed_a.snippet,
+                        after_snippet=added_a.snippet if added_a else "",
+                    )
+                )
 
         b_empty = len(b_fn.empty_err_lines) if b_fn else 0
         if len(h_fn.empty_err_lines) > b_empty:

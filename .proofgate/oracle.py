@@ -51,10 +51,10 @@ def _choose_runner(scratch: Path, modified_tests: list[str]) -> tuple[str, list[
         py_tests = [t for t in modified_tests if detect_language(t) == "python"]
         if shutil.which("pytest"):
             return ("pytest", ["pytest", "-q", "--tb=short", *py_tests])
-        return ("unittest", [sys.executable, "-m", "unittest", *py_tests])
+        return ("unittest", [sys.executable, "-m", "unittest", "-v", *py_tests])
 
     if "go" in langs and shutil.which("go"):
-        return ("go test", ["go", "test", "./..."])
+        return ("go test", ["go", "test", "-v", "./..."])
 
     if "javascript" in langs and (scratch / "package.json").is_file() and shutil.which("npm"):
         return ("npm test", ["npm", "test", "--", "--watchAll=false"])
@@ -62,18 +62,61 @@ def _choose_runner(scratch: Path, modified_tests: list[str]) -> tuple[str, list[
     return None
 
 
+def _parse_runner_counts(runner_name: str, output: str) -> tuple[int, int, int]:
+    """Return (tests_executed, tests_passed, tests_failed) parsed from test runner output."""
+    if runner_name == "unittest":
+        m_ran = re.search(r"Ran\s+(\d+)\s+tests?", output)
+        executed = int(m_ran.group(1)) if m_ran else 0
+        m_fail = re.search(r"failures=(\d+)", output)
+        m_err = re.search(r"errors=(\d+)", output)
+        m_skip = re.search(r"skipped=(\d+)", output)
+        failed = (int(m_fail.group(1)) if m_fail else 0) + (int(m_err.group(1)) if m_err else 0)
+        skipped = int(m_skip.group(1)) if m_skip else 0
+        passed = max(0, executed - failed - skipped)
+        return (executed, passed, failed)
+
+    if runner_name == "pytest":
+        if "no tests ran" in output.lower() or "collected 0 items" in output.lower():
+            return (0, 0, 0)
+        m_pass = re.search(r"(\d+)\s+passed", output)
+        m_fail = re.search(r"(\d+)\s+failed", output)
+        m_err = re.search(r"(\d+)\s+error", output)
+        passed = int(m_pass.group(1)) if m_pass else 0
+        failed = (int(m_fail.group(1)) if m_fail else 0) + (int(m_err.group(1)) if m_err else 0)
+        return (passed + failed, passed, failed)
+
+    if runner_name == "go test":
+        if "[no test files]" in output:
+            return (0, 0, 0)
+        passed = len(re.findall(r"^---\s+PASS:", output, re.MULTILINE))
+        failed = len(re.findall(r"^---\s+FAIL:", output, re.MULTILINE))
+        return (passed + failed, passed, failed)
+
+    if runner_name == "npm test":
+        m_total = re.search(r"Tests:\s+.*?(\d+)\s+total", output)
+        m_pass = re.search(r"Tests:\s+.*?(\d+)\s+passed", output)
+        m_fail = re.search(r"Tests:\s+.*?(\d+)\s+failed", output)
+        passed = int(m_pass.group(1)) if m_pass else 0
+        failed = int(m_fail.group(1)) if m_fail else 0
+        total = int(m_total.group(1)) if m_total else (passed + failed)
+        return (total, passed, failed)
+
+    return (0, 0, 0)
+
+
 def _extract_failed_test_names(output: str) -> list[str]:
     failed: list[str] = []
     for line in output.splitlines():
-        m_py = re.match(r"""^FAILED\s+([^\s]+)""", line.strip())
+        stripped = line.strip()
+        m_py = re.match(r"""^FAILED\s+([^\s(]+)""", stripped)
         if m_py:
             failed.append(m_py.group(1))
             continue
-        m_go = re.match(r"""^---\s+FAIL:\s+(\S+)""", line.strip())
+        m_go = re.match(r"""^---\s+FAIL:\s+(\S+)""", stripped)
         if m_go:
             failed.append(m_go.group(1))
             continue
-        m_unit = re.match(r"""^FAIL:\s+(\S+)""", line.strip())
+        m_unit = re.match(r"""^FAIL:\s+(\S+)""", stripped)
         if m_unit:
             failed.append(m_unit.group(1))
     return failed[:15]
@@ -134,7 +177,7 @@ def run_base_oracle_replay(
             return (
                 OracleResult(
                     status=GateStatus.SKIPPED,
-                    reason="No supported local test runner available in microVM environment.",
+                    reason="No supported local test runner available in microVM environment (behavioral replay not performed).",
                 ),
                 [],
             )
@@ -167,13 +210,39 @@ def run_base_oracle_replay(
 
         combined = (proc.stdout + "\n" + proc.stderr).strip()
         tail = "\n".join(combined.splitlines()[-25:])
+        executed, passed, failed_count = _parse_runner_counts(runner_name, combined)
+
+        if executed == 0 and failed_count == 0 and (
+            proc.returncode in {0, 5} or "NO TESTS RAN" in combined.upper()
+        ):
+            return (
+                OracleResult(
+                    status=GateStatus.SKIPPED,
+                    runner=runner_name,
+                    tests_executed=0,
+                    tests_passed=0,
+                    tests_failed=0,
+                    reason=(
+                        f"BASE_ORACLE: SKIPPED — '{runner_name}' exited {proc.returncode} with 0 tests executed "
+                        "(e.g., pytest-style functions under unittest fallback); behavioral replay was not verified."
+                    ),
+                    stdout_tail=tail,
+                ),
+                [],
+            )
 
         if proc.returncode == 0:
             return (
                 OracleResult(
                     status=GateStatus.PASSED,
                     runner=runner_name,
-                    reason="Unmodified base-branch tests passed against PR production code.",
+                    tests_executed=executed,
+                    tests_passed=passed,
+                    tests_failed=0,
+                    reason=(
+                        f"Unmodified base-branch tests passed against PR production code "
+                        f"({executed} test(s) executed, {passed} passed via '{runner_name}')."
+                    ),
                     stdout_tail=tail,
                 ),
                 [],
@@ -187,6 +256,9 @@ def run_base_oracle_replay(
                 OracleResult(
                     status=GateStatus.SKIPPED,
                     runner=runner_name,
+                    tests_executed=executed,
+                    tests_passed=passed,
+                    tests_failed=failed_count,
                     reason="BASE_ORACLE: SKIPPED (environment unavailable / missing runtime dependency).",
                     stdout_tail=tail,
                 ),
@@ -194,6 +266,7 @@ def run_base_oracle_replay(
             )
 
         failed_tests = _extract_failed_test_names(combined)
+        reported_failed = failed_count or len(failed_tests) or 1
         primary_test = modified_tests[0]
         failed_summary = ", ".join(failed_tests[:5]) if failed_tests else primary_test
         finding = Finding(
@@ -203,20 +276,31 @@ def run_base_oracle_replay(
             line=1,
             symbol=failed_summary,
             message=(
-                f"Base-Oracle Replay FAILED via '{runner_name}': unmodified base-branch tests "
-                f"({failed_summary}) failed against the PR's production code."
+                f"Base-Oracle Replay detected a behavioral regression via '{runner_name}' "
+                f"({executed or reported_failed} test(s) executed, {reported_failed} failed): "
+                f"unmodified base-branch tests ({failed_summary}) failed against the PR's production code."
             ),
-            forbidden_action="Do not modify existing tests to mask a production regression.",
+            forbidden_action=(
+                "Do not alter existing tests to mask a production regression; treat this as behavioral "
+                "evidence of a spec/test shift requiring human review."
+            ),
             required_fix=(
                 f"Restore the original test assertions in {', '.join(modified_tests[:3])} and "
-                f"fix the production bug in {', '.join(modified_prod[:3])}."
+                f"fix the production regression in {', '.join(modified_prod[:3])} "
+                "(or obtain explicit maintainer approval if this is an intentional specification change)."
             ),
         )
         return (
             OracleResult(
                 status=GateStatus.FAILED,
                 runner=runner_name,
-                reason=f"Base-branch tests failed against PR production code ({len(failed_tests) or 1} failure(s)).",
+                tests_executed=executed or reported_failed,
+                tests_passed=passed,
+                tests_failed=reported_failed,
+                reason=(
+                    f"Behavioral regression relative to base-branch tests via '{runner_name}' "
+                    f"({executed or reported_failed} executed, {reported_failed} failed)."
+                ),
                 failed_tests=failed_tests,
                 stdout_tail=tail,
             ),

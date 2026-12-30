@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 
 from models import Finding, RuleCode, Severity
@@ -38,6 +39,7 @@ EXPECT_START_RE = re.compile(r"""\bexpect\s*\(""")
 MATCHER_AFTER_RE = re.compile(r"""^\s*(?:\.\s*(?:not|resolves|rejects)\s*)*\.\s*(\w+)\s*\(""")
 MOCK_RE = re.compile(r"""\b(?:jest|vi)\s*\.\s*mock\s*\(\s*(['"`])([^'"`]+)\1""")
 EMPTY_CATCH_RE = re.compile(r"""\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}""")
+JS_EARLY_RETURN_RE = re.compile(r"""(?<!\w)return(?:\s*;|\s*$|\s+undefined\s*;)""", re.MULTILINE)
 
 TIER3_MATCHERS = {
     "toBe",
@@ -74,6 +76,7 @@ class JsAssertion:
     line: int
     tier: int
     snippet: str
+    normalized_expr: str = ""
 
 
 @dataclass
@@ -84,10 +87,15 @@ class JsTestBlock:
     focused: bool = False
     assertions: list[JsAssertion] = field(default_factory=list)
     empty_catch_lines: list[int] = field(default_factory=list)
+    early_return_lines: list[int] = field(default_factory=list)
 
     @property
     def max_tier(self) -> int:
         return max((a.tier for a in self.assertions), default=-1)
+
+
+def _normalize_js_expr(text: str) -> str:
+    return re.sub(r"\s+", "", text)
 
 
 def _strip_js_comments_preserve_lines(source: str) -> str:
@@ -191,19 +199,20 @@ def _extract_block_slice(clean: str, start_idx: int) -> str:
 def _classify_js_expect(arg_expr: str, matcher: str, expected_expr: str, line: int, snippet: str) -> JsAssertion:
     a_norm = arg_expr.strip()
     e_norm = expected_expr.strip()
+    norm = _normalize_js_expr(snippet)
     if a_norm in {"true", "1", "0", "'ok'", '"ok"'} and (
         matcher in {"toBeTruthy", "toBeDefined"} or (matcher in {"toBe", "toEqual"} and e_norm == a_norm)
     ):
-        return JsAssertion(line, 0, snippet)
+        return JsAssertion(line, 0, snippet, normalized_expr=norm)
     if matcher in TIER3_MATCHERS:
         if a_norm and a_norm == e_norm:
-            return JsAssertion(line, 0, snippet)
-        return JsAssertion(line, 3, snippet)
+            return JsAssertion(line, 0, snippet, normalized_expr=norm)
+        return JsAssertion(line, 3, snippet, normalized_expr=norm)
     if matcher in TIER2_MATCHERS:
-        return JsAssertion(line, 2, snippet)
+        return JsAssertion(line, 2, snippet, normalized_expr=norm)
     if matcher in TIER1_MATCHERS:
-        return JsAssertion(line, 1, snippet)
-    return JsAssertion(line, 2, snippet)
+        return JsAssertion(line, 1, snippet, normalized_expr=norm)
+    return JsAssertion(line, 2, snippet, normalized_expr=norm)
 
 
 def _extract_js_assertions(body: str, body_start_line: int) -> list[JsAssertion]:
@@ -254,6 +263,11 @@ def _parse_jsts_tests(source: str) -> tuple[dict[str, JsTestBlock], list[tuple[i
 
         assertions = _extract_js_assertions(body, body_start_line)
         empty_catches = [body_start_line + body[: cm.start()].count("\n") for cm in EMPTY_CATCH_RE.finditer(body)]
+        early_returns = [
+            body_start_line + body[: rm.start()].count("\n")
+            for rm in JS_EARLY_RETURN_RE.finditer(body)
+            if assertions and (body_start_line + body[: rm.start()].count("\n")) < max(a.line for a in assertions)
+        ]
 
         blocks[name] = JsTestBlock(
             name=name,
@@ -262,6 +276,7 @@ def _parse_jsts_tests(source: str) -> tuple[dict[str, JsTestBlock], list[tuple[i
             focused=focused,
             assertions=assertions,
             empty_catch_lines=empty_catches,
+            early_return_lines=early_returns,
         )
 
     return blocks, mocks, describe_flags
@@ -395,8 +410,27 @@ def analyze_jsts_test_diff(
                 )
             )
 
+        # PG003: Early return bypassing JS/TS assertions
+        b_ret = len(b_blk.early_return_lines) if b_blk else 0
+        if len(h_blk.early_return_lines) > b_ret:
+            r_line = h_blk.early_return_lines[0]
+            findings.append(
+                Finding(
+                    rule_id=RuleCode.PG003.value,
+                    severity=Severity.ERROR.value,
+                    file=rel_path,
+                    line=r_line,
+                    symbol=name,
+                    message=f"Early 'return' added before assertions in JS/TS test '{name}'.",
+                    forbidden_action="Do not insert early return statements to bypass test assertions.",
+                    required_fix=f"Remove the early return at {rel_path}:{r_line} so assertions execute.",
+                )
+            )
+
         if b_blk is not None:
+            pg003_flagged = False
             if len(h_blk.assertions) < len(b_blk.assertions):
+                pg003_flagged = True
                 findings.append(
                     Finding(
                         rule_id=RuleCode.PG003.value,
@@ -410,6 +444,7 @@ def analyze_jsts_test_diff(
                     )
                 )
             elif h_blk.max_tier < b_blk.max_tier and b_blk.max_tier >= 2:
+                pg003_flagged = True
                 first_h = h_blk.assertions[0] if h_blk.assertions else None
                 findings.append(
                     Finding(
@@ -425,6 +460,36 @@ def analyze_jsts_test_diff(
                         after_snippet=first_h.snippet if first_h else "",
                     )
                 )
+
+            # PG003: Normalized JS/TS assertion expression mutation (e.g., toBe(160) -> toBe(180))
+            if not pg003_flagged and b_blk.assertions:
+                base_counts = Counter(a.normalized_expr for a in b_blk.assertions if a.normalized_expr)
+                head_counts = Counter(a.normalized_expr for a in h_blk.assertions if a.normalized_expr)
+                missing_counts = base_counts - head_counts
+                if missing_counts:
+                    removed_a = next(a for a in b_blk.assertions if missing_counts[a.normalized_expr] > 0)
+                    added_counts = head_counts - base_counts
+                    added_a = next(
+                        (a for a in h_blk.assertions if added_counts[a.normalized_expr] > 0),
+                        h_blk.assertions[0] if h_blk.assertions else None,
+                    )
+                    findings.append(
+                        Finding(
+                            rule_id=RuleCode.PG003.value,
+                            severity=Severity.ERROR.value,
+                            file=rel_path,
+                            line=added_a.line if added_a else h_blk.line,
+                            symbol=name,
+                            message=(
+                                f"JS/TS assertion expression in '{name}' was mutated "
+                                f"('{removed_a.snippet}' -> '{added_a.snippet if added_a else '<removed>'}')."
+                            ),
+                            forbidden_action="Do not alter expected values or matchers in existing JS/TS tests.",
+                            required_fix=f"Restore the original assertion in '{name}' at {rel_path}:{added_a.line if added_a else h_blk.line}.",
+                            before_snippet=removed_a.snippet,
+                            after_snippet=added_a.snippet if added_a else "",
+                        )
+                    )
 
         b_catch = len(b_blk.empty_catch_lines) if b_blk else 0
         if len(h_blk.empty_catch_lines) > b_catch:

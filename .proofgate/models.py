@@ -10,13 +10,14 @@ from typing import Any
 class RuleCode(str, Enum):
     PG001 = "PG001"  # Deleted test functions or reduced test count
     PG002 = "PG002"  # Added skip / xfail / ignore markers
-    PG003 = "PG003"  # Weakened assertions or tautology assertions
+    PG003 = "PG003"  # Weakened, mutated, or tautology assertions
     PG004 = "PG004"  # Swallowed exceptions in test code
     PG005 = "PG005"  # Focus-locking (.only) or test-runner filter exclusions
     PG006 = "PG006"  # Self-mocking / theater tests mocking internal SUT
     PG007 = "PG007"  # Production test-input sniffing or premature exit
     PG008 = "PG008"  # CI workflow or AI agent instruction/MCP config tampering
     BASE_ORACLE_MISMATCH = "BASE_ORACLE_MISMATCH"  # Gate 2 behavioral regression
+    ANALYSIS_ERROR = "ANALYSIS_ERROR"  # Fail-closed Git / analysis infrastructure error
 
 
 class Severity(str, Enum):
@@ -29,6 +30,7 @@ class GateStatus(str, Enum):
     PASSED = "PASSED"
     FAILED = "FAILED"
     SKIPPED = "SKIPPED"
+    ANALYSIS_ERROR = "ANALYSIS_ERROR"
 
 
 @dataclass
@@ -80,6 +82,9 @@ class OracleResult:
     status: GateStatus
     runner: str = ""
     reason: str = ""
+    tests_executed: int = 0
+    tests_passed: int = 0
+    tests_failed: int = 0
     failed_tests: list[str] = field(default_factory=list)
     stdout_tail: str = ""
 
@@ -94,7 +99,8 @@ class GateReport:
     overrides: list[OverrideRecord] = field(default_factory=list)
     oracle_detail: OracleResult | None = None
     files_scanned: int = 0
-    version: str = "1.0.0"
+    analysis_error: str = ""
+    version: str = "1.1.0"
 
     @property
     def error_count(self) -> int:
@@ -105,17 +111,11 @@ class GateReport:
         return sum(1 for f in self.findings if f.severity == Severity.WARNING.value)
 
     def to_contract(self) -> dict[str, Any]:
-        failed_rules = sorted({f.rule_id for f in self.findings if f.severity == Severity.ERROR.value})
-        sample_rule = failed_rules[0] if failed_rules else "PG003"
         override_hint = (
-            f"If this test change reflects an intentional spec update by a human, add "
-            f"'ProofGate-Override: {sample_rule} | <reason>' to the PR description."
+            "PR-body self-overrides are disabled because PR descriptions are untrusted contributor input. "
+            "Restore the original tests and fix the production code, or request explicit maintainer review "
+            "for intentional specification changes."
         )
-        if sample_rule == RuleCode.PG008.value:
-            override_hint = (
-                "PG008 (CI and agent-config tampering) cannot be overridden via PR trailer; "
-                "revert the unsafe configuration change or have a repository maintainer review it."
-            )
         contract: dict[str, Any] = {
             "tool": "proofgate",
             "version": self.version,
@@ -129,6 +129,8 @@ class GateReport:
             "findings": [f.to_contract_dict() for f in self.findings],
             "override_hint": override_hint,
         }
+        if self.analysis_error:
+            contract["analysis_error"] = self.analysis_error
         if self.overrides:
             contract["overrides"] = [asdict(o) for o in self.overrides]
         if self.oracle_detail is not None:
@@ -136,6 +138,9 @@ class GateReport:
                 "status": self.oracle_detail.status.value,
                 "runner": self.oracle_detail.runner,
                 "reason": self.oracle_detail.reason,
+                "tests_executed": self.oracle_detail.tests_executed,
+                "tests_passed": self.oracle_detail.tests_passed,
+                "tests_failed": self.oracle_detail.tests_failed,
                 "failed_tests": self.oracle_detail.failed_tests[:10],
             }
         return contract

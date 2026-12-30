@@ -1,0 +1,5 @@
+# Require repository maintainer approval for any changes to ProofGate config, engine, or approvals
+/.chainguard/ @vishalkumar9552
+/.proofgate/ @vishalkumar9552
+/.proofgate-approvals.json @vishalkumar9552
+/.github/workflows/ @vishalkumar9552

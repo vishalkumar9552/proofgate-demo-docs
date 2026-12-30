@@ -9,8 +9,19 @@ checks:
   proofgate-static:
     description: >-
       Zero-network AST test-integrity, mock-theater, production test-sniffing,
-      and CI/agent-config tamper check (PG001-PG008) with MCP repair contract.
-    cmd: [python3, .proofgate/proofgate.py, --mode, static, --format, chainguard]
+      and CI/agent-config tamper check (PG001-PG008) executed from the trusted
+      CHAINGUARD_BASE_REVISION engine copy.
+    cmd:
+      - python3
+      - -c
+      - >-
+        import io, os, subprocess, sys, tarfile, tempfile;
+        base = os.environ.get("CHAINGUARD_BASE_REVISION", "").strip();
+        sys.exit(2) if not base else None;
+        d = tempfile.mkdtemp(prefix="pg-base-", dir="/var/tmp");
+        raw = subprocess.check_output(["git", "archive", "--format=tar", base, ".proofgate"]);
+        tarfile.open(fileobj=io.BytesIO(raw)).extractall(d);
+        raise SystemExit(subprocess.call([sys.executable, os.path.join(d, ".proofgate", "proofgate.py"), "--mode", "static", "--format", "chainguard"]))
     timeout: 3m
     vars:
       PR_BODY: "${{ context.github.pull_request.body }}"
@@ -18,10 +29,20 @@ checks:
 
   proofgate-oracle:
     description: >-
-      Base-Oracle Replay check that restores unmodified test files from
-      CHAINGUARD_BASE_REVISION into /var/tmp and runs them against the PR code
-      to prove behavioral test tampering.
-    cmd: [python3, .proofgate/proofgate.py, --mode, oracle, --format, chainguard]
+      Base-Oracle Replay check executed from the trusted CHAINGUARD_BASE_REVISION
+      engine copy; restores unmodified test files into /var/tmp and runs them
+      against PR production code to surface behavioral regressions.
+    cmd:
+      - python3
+      - -c
+      - >-
+        import io, os, subprocess, sys, tarfile, tempfile;
+        base = os.environ.get("CHAINGUARD_BASE_REVISION", "").strip();
+        sys.exit(2) if not base else None;
+        d = tempfile.mkdtemp(prefix="pg-base-", dir="/var/tmp");
+        raw = subprocess.check_output(["git", "archive", "--format=tar", base, ".proofgate"]);
+        tarfile.open(fileobj=io.BytesIO(raw)).extractall(d);
+        raise SystemExit(subprocess.call([sys.executable, os.path.join(d, ".proofgate", "proofgate.py"), "--mode", "oracle", "--format", "chainguard"]))
     timeout: 5m
     vars:
       TMPDIR: /var/tmp
